@@ -1,3 +1,23 @@
+# headlesscode v1.9.18
+
+- Landed the RSI harness/test-edit bypass flags (owner-directed, #185):
+  `--allow-harness-edits` / `--allow-test-edits` (plus env vars) narrow
+  the mutation hard-protections for candidates, and
+  `--auto-activate-harness` checks out the selected candidate on a clean
+  tree. Secrets stay protected on every path; default runs stay fully
+  locked down.
+- Pinned the automatic-deploy readiness check with unit tests
+  (`deployGateReady`: ready only when every group is done, none failed,
+  reviews clean when enabled, QA passed when enabled).
+- Fleet-dependent tests skip cleanly without the private test source
+  (shared `shouldSkipFleetTest` probe); dashboard tests skip without the
+  external Capsize UI bundle.
+
+## Verification
+
+- `npx tsc --noEmit` clean; full `npm test` green (340 files); new
+  standards violations attributable to this change: zero.
+
 # headlesscode v1.9.17
 
 - Removed the human-approval deploy gate: `orchestrate --deploy` now runs
