@@ -25,6 +25,12 @@ import * as path from "node:path"
 import { startDashboardServer } from "../server.js"
 import type { Server } from "node:http"
 import { runMain } from "../../test-runner.js"
+import { isDashboardArtifactAvailable } from "../page.js"
+
+if (!isDashboardArtifactAvailable()) {
+	console.log("SKIP page-route: dashboard artifact not built")
+	process.exit(0)
+}
 
 async function tmpRepo(prefix = "hc-page-route-"): Promise<string> {
 	return fs.mkdtemp(path.join(os.tmpdir(), prefix))

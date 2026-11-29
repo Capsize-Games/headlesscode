@@ -18,6 +18,21 @@ function htmlAttribute(value: string): string {
  * requests. Reads are lazy so importing the CLI or server never requires the
  * sibling web workspace; a missing build is an explicit service error.
  */
+/**
+ * True when the external Capsize dashboard artifact is present.
+ * Test entries probe this and SKIP when the sibling web workspace is
+ * not built on this machine; serving itself still fails loudly.
+ */
+export function isDashboardArtifactAvailable(): boolean {
+	try {
+		return (
+			readFileSync(path.join(UI_DIST, "page-template.html"), "utf8").length > 0
+		)
+	} catch {
+		return false
+	}
+}
+
 export function renderPage(repo?: string): string {
 	const templatePath = path.join(UI_DIST, "page-template.html")
 	const template = readFileSync(templatePath, "utf8")

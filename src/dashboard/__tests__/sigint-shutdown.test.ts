@@ -36,6 +36,12 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 import { runMain } from "../../test-runner.js"
+import { isDashboardArtifactAvailable } from "../page.js"
+
+if (!isDashboardArtifactAvailable()) {
+	console.log("SKIP sigint-shutdown: dashboard artifact not built")
+	process.exit(0)
+}
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL("../../../", import.meta.url)))
 

@@ -17,8 +17,13 @@ import os from "node:os"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
 
-const { renderPage } = await import("../src/dashboard/page.ts")
+const { isDashboardArtifactAvailable, renderPage } =
+	await import("../src/dashboard/page.ts")
 
+if (!isDashboardArtifactAvailable()) {
+	console.log("SKIP dashboard-page-parse: dashboard artifact not built")
+	process.exit(0)
+}
 const html = renderPage()
 const m = html.match(/<script>([\s\S]*?)<\/script>/)
 if (!m) {

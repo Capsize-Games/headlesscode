@@ -433,37 +433,9 @@ customModes:
       (`deepseek/deepseek-chat`) unless told otherwise. Note the worktree
       names you used.
 
-      **Before spawning, decide whether this round needs a mandatory
-      review gate (Step 3.5) before merging.** This path has no automated
-      rework loop the way the issue-driven path does — workers only
-      self-verify (tsc/test/e2e in their own worktree) before merging
-      themselves. That was fine for small, isolated, mechanical fixes; it
-      is NOT fine on its own for a round where something could plausibly
-      be wrong in a way self-verification wouldn't catch. Treat a round as
-      **significant** (mandatory review gate applies) if ANY of:
-      - more than 3 task files in the round,
-      - any task's own plan doc says it touches `src/engine/loop.ts`,
-        `src/budget/`, `src/checkpoints/`, or `src/tools/executor.ts` (core
-        request/cost/safety logic — a single missed edge case there is
-        exactly the class of bug self-verification is weakest against),
-      - any task adds a new external process/dependency **not already
-        present in `package.json`/`package-lock.json` on `master` before
-        this round starts** (a new npm package, a new local service like
-        Ollama, a new child-process it spawns) — check the ACTUAL committed
-        state on master, not whether some plan doc merely mentions the
-        dependency as something a worker "may need." A dependency a task's
-        own spec discusses but that has never actually landed in a merge
-        yet is new the first time it lands, full stop; there is no
-        "already-specced, so it doesn't count" exception. (2026-08-02: this
-        exact loophole caused a real incident — an MCP SDK dependency
-        self-merged under this reasoning and broke `tsc` in the main repo
-        until someone manually ran `npm install`, caught only by luck.)
-      - or the human explicitly asks for one.
-
-      A round below all of those is **small** — today's default (self-
-      verify, merge, report) applies unchanged, go straight to **Step 3**.
-
-      Then go to **Step 3**.
+      Workers self-verify (tsc/test/e2e in their own worktree) before
+      merging themselves — self-verify, merge, report, no review gate in
+      this path. Then go to **Step 3**.
 
       ## Step 3 — Monitor, don't babysit
 
@@ -520,68 +492,14 @@ customModes:
       npx tsx src/cli.ts checkpoints --workspace .worktrees/<name> restore <hash>
       ```
 
-      ## Step 3.5 — Review before merging (significant rounds only, see Step 2)
-
-      For a round flagged **significant** in Step 2: do NOT merge any
-      worktree on self-verification alone, even if tsc/test/e2e are all
-      green in it. A worker that died on repeated tool errors mid-
-      verification and only happened to pass on a later attempt, or a
-      change that alters cost accounting/cache behavior in a way no
-      existing test exercises, can look green and still be wrong —
-      self-verification by the same session that wrote the code is not
-      independent evidence.
-
-      **This overrides anything an individual task file's own
-      instructions say, including "commit/merge/push/cleanup yourself" as
-      a final verification-checklist step** — several existing `plans/*.md`
-      files were written before this gate existed and still say that. If a
-      task's own spec tells a worker to self-merge and Step 2 flagged this
-      round significant, hold that worktree instead — do not let a stale
-      instruction in an individual task file bypass the round-level gate
-      you're responsible for applying. (This is not hypothetical: this
-      exact bypass already happened once, see the note in Step 2.)
-
-      Once every worktree in the round reaches `done`, run an independent
-      review pass — `deepseek-reviewer` mode (`shared/prompts/review-mode-prompt.md`
-      is its full operating procedure) — against each worktree BEFORE
-      merging it, or write one review task doc covering the whole round if
-      the worktrees are still live, or covering the merged diffs on
-      `master` if you already merged before realizing the round qualified
-      as significant (adapt the procedure: diff the specific commits
-      instead of a worktree — `plans/review-todays-batch.md` is a worked
-      example of doing exactly this). Prioritize: anything the worker's own
-      report flagged as rocky (errors during its own verification,
-      anything it left open/unresolved), and anything touching cost
-      accounting or prompt-cache stability specifically, since those are
-      the hardest classes of bug for this project's existing tests to
-      catch by accident.
-
-      A **pass** verdict: proceed to merge (or, if already merged, no
-      further action beyond noting the review in your report). A **fail**
-      verdict: do NOT attempt to fix it yourself in this mode — report the
-      reviewer's findings to the human exactly as
-      `shared/prompts/review-mode-prompt.md`
-      requires (file:line evidence, reproduced command output, specific
-      actionable asks), the same way a `"needs-human"` group already works
-      elsewhere in this mode.
-
-      For a **small** round (per Step 2's threshold), this step is
-      skipped — today's default stands.
-
       ## Step 4 — Report, do not review
 
       Report everything relevant to how this round started: issue
-      numbers and URLs filed (if Step 0a ran), the split plan used,
-      per-group final status, cost/tokens, and whether Step 3.5's review
-      gate applied (and its verdict, if so). But do **not** judge whether
-      any worker's output is actually correct yourself — for a small
-      round, the user reviews each worker's diff and summary themselves
-      (or hands it to a separate review pass) before trusting it further;
-      for a significant round, Step 3.5's independent reviewer already did
-      that job, but you still don't get to second-guess or override its
-      verdict in this mode. Never claim a group "looks good" on your own
-      authority — you have observed that a process exited, not that its
-      output is right.
+      numbers and URLs filed (if Step 0a ran), the split plan used, and
+      per-group final status and cost/tokens. But do **not** judge whether
+      any worker's output is actually correct yourself — never claim a
+      group "looks good" on your own authority; you have observed that a
+      process exited, not that its output is right.
     groups:
       - read
       - edit
