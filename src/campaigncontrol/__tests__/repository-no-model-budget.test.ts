@@ -19,7 +19,7 @@ import type { OpenRouterBrokerGrant, OpenRouterCallReservation } from "../../rsi
 import type { ActiveCampaignRun } from "../store.js"
 import { runMain, type SuiteTest } from "../../test-runner.js"
 import {
-	isFleetTestSourceAvailable,
+	shouldSkipFleetTest,
 	requiredFleetTestRoot,
 } from "./fleet-test-source.js"
 
@@ -168,15 +168,7 @@ async function compiledRepairDefinitionGetsColdAndLiveAuthorityAndAZeroModelClai
 }
 
 async function realPythonBudgetOnlyBridgeFeedsHclAuthorityAndLocalClaim(): Promise<void> {
-	if (!isFleetTestSourceAvailable()) {
-		if (process.env.FLEET_SECURITY_WATCH_TEST_ROOT) {
-			requiredFleetTestRoot()
-		}
-		console.log(
-			"SKIP real Python bridge: Fleet source not staged",
-		)
-		return
-	}
+	if (shouldSkipFleetTest("real Python bridge")) return
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "hcl-no-model-python-bridge-"))
 	const campaignRoot = path.join(root, ".local", "state", "fleet-security-watch", "automation", "campaign")
 	const controlPath = path.join(root, ".local", "share", "headlesscode", "campaign-control", "control.json")

@@ -20,6 +20,33 @@ export function isFleetTestSourceAvailable(): boolean {
 	return existsSync(bridge)
 }
 
+/**
+ * Shared SKIP decision for Fleet-dependent test entries. Returns true
+ * when the caller should skip (absent source, no env var set): node:test
+ * entries exit(0), runMain entries return early. Throws naming the bridge
+ * when the env var IS set but points nowhere usable, so a
+ * misconfiguration fails loudly instead of silently skipping.
+ */
+export function shouldSkipFleetTest(
+	label: string,
+	candidate?: string,
+): boolean {
+	const root = candidate ?? process.env.FLEET_SECURITY_WATCH_TEST_ROOT
+	const present =
+		root !== undefined &&
+		existsSync(
+			path.join(path.resolve(root), "operations/campaign_budget_bridge.py"),
+		)
+	if (present) {
+		return false
+	}
+	if (process.env.FLEET_SECURITY_WATCH_TEST_ROOT) {
+		requiredFleetTestRoot()
+	}
+	console.log(`SKIP ${label}: Fleet source not staged`)
+	return true
+}
+
 export function requiredFleetTestRoot(): string {
 	const configured = process.env.FLEET_SECURITY_WATCH_TEST_ROOT
 	if (!configured) {

@@ -35,20 +35,9 @@ import {
 	v2ZeroCallScope, zeroCallInvalidVariants,
 } from "./budget-v2-proofs.js"
 import { expireGrantRow, grantDbPath } from "./budget-v2-handoff.js"
-import {
-	isFleetTestSourceAvailable,
-	requiredFleetTestRoot,
-} from "./fleet-test-source.js"
+import { shouldSkipFleetTest } from "./fleet-test-source.js"
 
-if (!isFleetTestSourceAvailable()) {
-	if (process.env.FLEET_SECURITY_WATCH_TEST_ROOT) {
-		requiredFleetTestRoot()
-	}
-	console.log(
-		"SKIP repository-budget-v2 integration: Fleet source not staged",
-	)
-	process.exit(0)
-}
+if (shouldSkipFleetTest("repository-budget-v2 integration")) process.exit(0)
 test(
 	"HCL binding sends v2 repository identities and both repositories " +
 		"consume the same legacy campaign lifetime pool",

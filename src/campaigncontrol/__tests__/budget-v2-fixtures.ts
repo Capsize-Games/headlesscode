@@ -26,12 +26,9 @@ export const keyIdentity = createHash("sha256").update(fakeKey).digest("hex")
 const sourceA = "1".repeat(40), sourceB = "2".repeat(40)
 const policyA = "a".repeat(64), policyB = "b".repeat(64)
 
-// Lazy: resolved per call, never at module top. A module-top call would
-// throw during static import evaluation on checkouts without the staged
-// private Fleet source, before any entry point gets a chance to SKIP.
-function fleetRoot(): string {
-	return requiredFleetTestRoot()
-}
+// Lazy: a module-top call would throw during static import on checkouts
+// without the staged private Fleet source, before any entry can SKIP.
+function fleetRoot(): string { return requiredFleetTestRoot() }
 
 export function authorityBridgeUrl(): string {
 	return pathToFileURL(path.join(fleetRoot(),
