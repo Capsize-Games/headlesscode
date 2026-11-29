@@ -23,6 +23,10 @@ import { fileURLToPath } from "node:url"
 
 import { writeTaskFiles } from "../orchestrator/task-files.js"
 import type { WorktreeSpec } from "../orchestrator/split.js"
+import {
+	DockerSessionProvider,
+	type DockerSessionProviderOptions,
+} from "./docker-provider.js"
 
 /** The worktree/issue spec a provider turns into an isolated session. */
 export interface CloudSessionRequest {
@@ -76,6 +80,93 @@ export interface CloudProvider {
 
 	/** Tear the session down (delete worktree/container/VM). */
 	teardown(handle: SessionHandle): Promise<void>
+}
+
+// ─── Execution-provider selection (issue #194) ──────────────────────────────
+//
+// `--execution-provider` / `HEADLESSCODE_EXECUTION_PROVIDER` names the worker
+// runtime behind the SAME five-method `CloudProvider` lifecycle above:
+//   - "local"     → LocalProcessProvider (host git worktrees + processes),
+//   - "docker"    → DockerSessionProvider (one isolated container per session),
+//   - "openshell" → OpenShellSessionProvider (constructed via its own
+//                   src/cloud/openshell-provider.ts path — NOT here, so this
+//                   module never takes on the OpenShell option shape and the
+//                   existing OpenShell construction path stays identical).
+
+/** Every worker runtime selectable via `--execution-provider`. */
+export type ExecutionProvider = "local" | "openshell" | "docker"
+
+/**
+ * Resolve a raw `--execution-provider` value (or the
+ * `HEADLESSCODE_EXECUTION_PROVIDER` env var) to an `ExecutionProvider`.
+ * Unknown/empty values fall back to "local" — the historical default the
+ * orchestrate/watch CLIs applied before "docker" existed, so existing
+ * environments behave identically.
+ */
+export function resolveExecutionProviderName(
+	value: string | undefined,
+): ExecutionProvider {
+	if (value === "openshell" || value === "docker") {
+		return value
+	}
+	return "local"
+}
+
+export interface CreateCloudProviderOptions {
+	/** Options forwarded when kind is "local". */
+	local?: LocalProcessProviderOptions
+	/** Options forwarded when kind is "docker". */
+	docker?: DockerSessionProviderOptions
+}
+
+/**
+ * True when argv explicitly names an `--execution-provider` (either the
+ * `--execution-provider <name>` or `--execution-provider=<name>` form).
+ * Used by the contained-profile guard: an explicit non-OpenShell provider
+ * is a usage error, while an implicit (env/default) one is upgraded.
+ */
+export function hasExplicitProviderFlag(argv: readonly string[]): boolean {
+	return argv.some((arg) => isProviderFlag(arg))
+}
+
+function isProviderFlag(arg: string): boolean {
+	const flag = "--execution-provider"
+	return arg === flag || arg.startsWith(`${flag}=`)
+}
+
+/**
+ * Usage error for an explicit non-OpenShell provider under the contained
+ * security profile (which routes through OpenShell and never falls back).
+ */
+export function containedProviderError(provider: ExecutionProvider): string {
+	const message =
+		`contained security profile cannot use the ${provider} execution provider`
+	return message
+}
+
+/**
+ * Map an execution-provider name to its `CloudProvider` implementation.
+ * "openshell" intentionally throws: `OpenShellSessionProvider` takes its own
+ * option shape and is constructed via `src/cloud/openshell-provider.ts`
+ * (see `openshell-worker.ts`); routing it through here would either widen
+ * this signature or silently drop its options. Callers that already handle
+ * "openshell" keep doing so unchanged.
+ */
+export function createCloudProvider(
+	kind: ExecutionProvider,
+	options: CreateCloudProviderOptions = {},
+): CloudProvider {
+	if (kind === "docker") {
+		return new DockerSessionProvider(options.docker)
+	}
+	if (kind === "openshell") {
+		throw new Error(
+			"createCloudProvider: openshell is constructed via " +
+				"src/cloud/openshell-provider.ts (OpenShellSessionProvider), " +
+				"not this factory",
+		)
+	}
+	return new LocalProcessProvider(options.local)
 }
 
 // ─── Local reference implementation ─────────────────────────────────────────

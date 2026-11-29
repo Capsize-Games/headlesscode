@@ -21,6 +21,7 @@ import {
 } from "../../rsi/fleet-repository-budget-ledger.js"
 import type { RepositoryBudgetAuthority } from "../repository-campaigns.js"
 import { runMain, type SuiteTest } from "../../test-runner.js"
+import { shouldSkipFleetTest } from "./fleet-test-source.js"
 import { pythonBridge } from "./repository-no-model-budget-bridge.js"
 import { makeCurlRepairV2Definition } from
 	"./curl-repair-v2-campaign-fixture.js"
@@ -41,7 +42,13 @@ interface BudgetFixture {
 	root: string
 	fleetRoot: string
 }
+const V2_BRIDGE_FALLBACK = path.resolve(
+	process.cwd(),
+	"../fleet-curl-repair-v2-evaluator-20261030",
+)
+
 async function pythonBridgeFeedsV2SnapshotAndLocalClaim(): Promise<void> {
+	if (shouldSkipFleetTest("v2 Python bridge", V2_BRIDGE_FALLBACK)) return
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "hcl-curl-v2-budget-"))
 	try {
 		const fixture = await createBudgetFixture(root)

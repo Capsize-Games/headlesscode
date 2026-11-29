@@ -1,112 +1,95 @@
 /**
- * Unit tests for src/deploy/gate.ts — the pure approval decision logic.
- * No git, no network, no deploy script is ever touched: `decideApproval` is a
- * pure function over resolved inputs. Run via `npm test`.
+ * Unit tests for src/deploy/gate.ts — the deployment summary builder.
+ * No git, no network, no deploy script is ever touched: buildDeploySummary
+ * reads only the files it is given. Run via `npm test`.
  */
 
 import assert from "node:assert/strict"
+import * as fs from "node:fs/promises"
+import * as os from "node:os"
+import * as path from "node:path"
 
-import { decideApproval, type ApprovalInputs } from "../gate.js"
+import { buildDeploySummary } from "../gate.js"
 import { runMain } from "../../test-runner.js"
 
-function inputs(over: Partial<ApprovalInputs>): ApprovalInputs {
-	return { interactive: false, approvalFileExists: false, ...over }
+async function tmpRepo(): Promise<string> {
+	return fs.mkdtemp(path.join(os.tmpdir(), "hc-deploy-summary-"))
 }
 
-// ─── Interactive mode ────────────────────────────────────────────────────────
-
-async function testInteractiveExplicitYesApproves(): Promise<void> {
-	for (const yes of ["y", "Y", "yes", "YES", " y ", "Yes"]) {
-		const result = decideApproval(inputs({ interactive: true, interactiveInput: yes }))
-		assert.equal(result.approved, true, `'${yes}' should approve`)
+async function testNotesFileTakesPriority(): Promise<void> {
+	const root = await tmpRepo()
+	try {
+		const notes = path.join(root, "notes.md")
+		await fs.writeFile(notes, "  Release the thing.  \n", "utf-8")
+		const out = buildDeploySummary({
+			repo: root,
+			batch: "b1",
+			notesPath: notes,
+			statePath: path.join(root, "missing.json"),
+		})
+		assert.match(out, /Release the thing\./)
+		assert.match(out, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+	} finally {
+		await fs.rm(root, { recursive: true, force: true })
 	}
 }
 
-async function testInteractiveAnythingElseDenies(): Promise<void> {
-	for (const no of ["", "n", "N", "no", "maybe", "  ", "0"]) {
-		const result = decideApproval(inputs({ interactive: true, interactiveInput: no }))
-		assert.equal(result.approved, false, `'${JSON.stringify(no)}' should deny`)
+async function testStateFileSummarizesGroups(): Promise<void> {
+	const root = await tmpRepo()
+	const group = { name: "g1", status: "done", issues: [12] }
+	const withVerdicts = {
+		...group, review_verdict: "clean", qa: { verdict: "pass" },
+	}
+	try {
+		const state = path.join(root, "state.json")
+		const body = JSON.stringify({ batch: "round-1", groups: [withVerdicts] })
+		await fs.writeFile(state, body, "utf-8")
+		const out = buildDeploySummary({ repo: root, statePath: state })
+		assert.match(out, /round-1/)
+		assert.match(out, /g1.*status=done/)
+		assert.match(out, /review=clean.*qa=pass/)
+	} finally {
+		await fs.rm(root, { recursive: true, force: true })
 	}
 }
 
-async function testInteractiveMissingInputDenies(): Promise<void> {
-	const result = decideApproval(inputs({ interactive: true, interactiveInput: undefined }))
-	assert.equal(result.approved, false)
-	assert.match(result.reason, /DENIED/)
+async function testMissingEverythingFallsBackToGeneric(): Promise<void> {
+	const root = await tmpRepo()
+	try {
+		const out = buildDeploySummary({
+			repo: root,
+			notesPath: path.join(root, "nope.md"),
+			statePath: path.join(root, "nope.json"),
+		})
+		assert.match(out, /nothing to summarize/)
+	} finally {
+		await fs.rm(root, { recursive: true, force: true })
+	}
 }
 
-// ─── Non-interactive token mode ──────────────────────────────────────────────
-
-async function testTokenMatchApproves(): Promise<void> {
-	const result = decideApproval(
-		inputs({ approvalToken: "deploy-token-123", tokenFileContent: "deploy-token-123" }),
-	)
-	assert.equal(result.approved, true)
-	assert.match(result.reason, /matched the token file/)
+async function testMalformedStateJsonFallsBackWithoutThrowing(): Promise<void> {
+	const root = await tmpRepo()
+	try {
+		const state = path.join(root, "state.json")
+		await fs.writeFile(state, "{not json", "utf-8")
+		const out = buildDeploySummary({ repo: root, batch: "b9", statePath: state })
+		assert.match(out, /b9/)
+	} finally {
+		await fs.rm(root, { recursive: true, force: true })
+	}
 }
 
-async function testTokenMismatchDenies(): Promise<void> {
-	const result = decideApproval(
-		inputs({ approvalToken: "wrong-token", tokenFileContent: "deploy-token-123" }),
-	)
-	assert.equal(result.approved, false)
-	assert.match(result.reason, /does not match/)
-}
+const tests = [
+	["notes file takes priority", testNotesFileTakesPriority],
+	["state file summarizes groups", testStateFileSummarizesGroups],
+	[
+		"missing everything falls back to generic",
+		testMissingEverythingFallsBackToGeneric,
+	],
+	[
+		"malformed state JSON falls back without throwing",
+		testMalformedStateJsonFallsBackWithoutThrowing,
+	],
+] as const
 
-async function testTokenWithEmptyFileContentDenies(): Promise<void> {
-	const result = decideApproval(inputs({ approvalToken: "x", tokenFileContent: "   " }))
-	assert.equal(result.approved, false, "whitespace-only token file content must not match")
-}
-
-async function testTokenSetButNoTokenFileDenies(): Promise<void> {
-	const result = decideApproval(inputs({ approvalToken: "x", tokenFileContent: undefined }))
-	assert.equal(result.approved, false)
-	assert.match(result.reason, /no token file/)
-}
-
-async function testTokenFileButNoEnvTokenDenies(): Promise<void> {
-	const result = decideApproval(inputs({ approvalToken: undefined, tokenFileContent: "x" }))
-	assert.equal(result.approved, false)
-	assert.match(result.reason, /DEPLOY_APPROVAL_TOKEN is not set/)
-}
-
-// ─── Non-interactive one-time approval file ──────────────────────────────────
-
-async function testApprovalFilePresenceApproves(): Promise<void> {
-	const result = decideApproval(inputs({ approvalFileExists: true }))
-	assert.equal(result.approved, true)
-	assert.match(result.reason, /one-time approval file/)
-}
-
-// ─── Never auto-approve ──────────────────────────────────────────────────────
-
-async function testNonInteractiveWithoutAnyApprovalDenies(): Promise<void> {
-	const result = decideApproval(inputs({}))
-	assert.equal(result.approved, false)
-	assert.match(result.reason, /never auto-approve/)
-}
-
-async function testNonInteractiveEverythingEmptyDenies(): Promise<void> {
-	const result = decideApproval(
-		inputs({ approvalToken: undefined, tokenFileContent: undefined, approvalFileExists: false }),
-	)
-	assert.equal(result.approved, false)
-}
-
-// ─── Runner ──────────────────────────────────────────────────────────────────
-
-const tests: Array<[string, () => Promise<void>]> = [
-	["interactive explicit yes approves", testInteractiveExplicitYesApproves],
-	["interactive anything-but-yes denies", testInteractiveAnythingElseDenies],
-	["interactive missing input denies", testInteractiveMissingInputDenies],
-	["token match approves", testTokenMatchApproves],
-	["token mismatch denies", testTokenMismatchDenies],
-	["empty token file content denies", testTokenWithEmptyFileContentDenies],
-	["token set but no token file denies", testTokenSetButNoTokenFileDenies],
-	["token file but no env token denies", testTokenFileButNoEnvTokenDenies],
-	["one-time approval file presence approves", testApprovalFilePresenceApproves],
-	["non-interactive without any approval denies (never auto-approve)", testNonInteractiveWithoutAnyApprovalDenies],
-	["all inputs empty denies", testNonInteractiveEverythingEmptyDenies],
-]
-
-runMain("deploy-gate decision", tests)
+runMain("deploy summary", tests)

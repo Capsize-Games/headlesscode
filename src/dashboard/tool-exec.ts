@@ -18,11 +18,14 @@
  *
  * Background-command semantics: `execute_command`'s timeout leaves the child
  * running in the background (the model gets partial output + "running in the
- * background"). For the proxy we call `executor.dispose()` in a `finally`,
- * which hard-kills any backgrounded child (see ToolExecutor.dispose /
- * killBackgroundCommands) — the proxy does NOT support long-running
- * background commands; a timed-out call returns partial output and the child
- * is reaped. Callers should pass an explicit `timeout` to bound long commands.
+ * background"). For the proxy we `await` the execute and call
+ * `executor.dispose()` in a `finally`, which hard-kills any backgrounded
+ * child (see ToolExecutor.dispose / killBackgroundCommands) — the proxy does
+ * NOT support long-running background commands; a timed-out call returns
+ * partial output and the child is reaped. Callers should pass an explicit
+ * `timeout` to bound long commands. The `await` matters: disposing before
+ * the execute settles would clear an empty background set while the child is
+ * still spawning, orphaning it past the call (issue #186).
  */
 
 import * as fs from "node:fs"
@@ -55,18 +58,19 @@ export interface ToolExecuteResult {
  * a timed-out backgrounded `execute_command` child is hard-killed rather than
  * orphaned.
  */
-export function executeTool(req: ToolExecuteRequest): Promise<ToolExecuteResult> {
+export async function executeTool(req: ToolExecuteRequest): Promise<ToolExecuteResult> {
 	const err = validateToolExecuteRequest(req)
 	if (err) {
-		return Promise.resolve({ ok: false, isError: true, content: err })
+		return { ok: false, isError: true, content: err }
 	}
 	const executor = createHeadlessExecutor(req.workspace)
 	try {
-		return executor.execute(req.name, req.args).then((result: ToolResult) => ({
+		const result: ToolResult = await executor.execute(req.name, req.args)
+		return {
 			ok: !result.isError,
 			isError: result.isError,
 			content: result.content,
-		}))
+		}
 	} finally {
 		executor.dispose()
 	}

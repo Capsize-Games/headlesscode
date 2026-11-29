@@ -11,13 +11,13 @@
 #   2. QA tool discipline: the QA session is exposed read + command tools only
 #      (mock log never shows write_to_file) and parses QA_VERDICT.
 #   3. scripts/run-qa.sh wrapper: .qa.pid / .qa.exit / .qa.done / qa.log.
-#   4. Deploy gate standalone: DENIED with a wrong token (exit 3, marker
-#      absent), approved with a matching token (fake deploy script writes a
-#      marker), approved via a human-created one-time approval file, and path
-#      safety (deploy script escaping the repo root is refused).
-#   5. `orchestrate --deploy` wiring: after a passing round the gate runs and
-#      the fake deploy script is invoked; with a wrong token the round ends
-#      DENIED (exit 1) and the deploy script is NOT invoked.
+#   4. Deploy gate standalone: no token or approval file needed — a plain
+#      invocation runs the fake deploy script (marker written, exit 0);
+#      path safety still holds (deploy script escaping the repo root is
+#      refused with exit 2, missing script exits 2).
+#   5. `orchestrate --deploy` wiring: after a passing round the deploy runs
+#      automatically and the fake deploy script is invoked; a second run
+#      re-invokes it (nothing to approve).
 #   6. QA-fail rework loop (issue #52): a real QA FAIL verdict auto-triggers a
 #      rework cycle on the SAME worktree (REWORK_QA=1 mock: first QA fails,
 #      second passes) — the round re-reviews clean and re-QA's pass inside ONE
@@ -175,7 +175,7 @@ customModes:
 EOF
 
 # Fake deploy script: NEVER deploys anything — writes a marker file with the
-# args it was called with, so the e2e can assert "only called after approval".
+# args it was called with, so the e2e can assert it ran with forwarded args.
 mkdir -p "$FIXTURE/scripts"
 cat > "$FIXTURE/scripts/deploy-production.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -353,73 +353,26 @@ set -euo pipefail
 echo "deploy-called args=[$*] at $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$PWD/.e2e-deploy-ran"
 EOF
 chmod +x "$DEPLOY_TARGET/scripts/deploy-production.sh"
-printf '%s\n' "correct-token" > "$DEPLOY_TARGET/.deploy-approval"
 
-# 8a. Wrong token -> denied (exit 3), deploy script NOT called.
-GATE_DENIED_OUT="$(mktemp "$TMPDIR/headlesscode-e2e4-gate-denied-XXXXXX.out")"
-(
-	cd "$ROOT" &&
-		DEPLOY_APPROVAL_TOKEN="wrong-token" \
-		bash scripts/deploy-gate.sh "$DEPLOY_TARGET" --batch e2e
-) >"$GATE_DENIED_OUT" 2>&1
-GATE_DENIED_EXIT=$?
-echo "  gate (wrong token) exit: $GATE_DENIED_EXIT"
-if [ "$GATE_DENIED_EXIT" -eq 3 ]; then
-	pass "gate DENIED with a wrong token (exit 3)"
-else
-	fail "expected exit 3 for wrong token (got $GATE_DENIED_EXIT)"
-	tail -n 15 "$GATE_DENIED_OUT" >&2
-fi
-if [ ! -f "$DEPLOY_TARGET/.e2e-deploy-ran" ]; then
-	pass "deploy script NOT called on denial (no marker)"
-else
-	fail "deploy script WAS called despite denial"
-fi
-if grep -q "DENIED" "$GATE_DENIED_OUT"; then
-	pass "denial printed a clear message"
-else
-	fail "denial message missing"
-fi
-
-# 8b. Matching token -> approved, fake deploy script invoked with args.
+# 8a. Plain invocation (no token, no approval file) runs the deploy script.
 GATE_APPROVED_OUT="$(mktemp "$TMPDIR/headlesscode-e2e4-gate-approved-XXXXXX.out")"
 (
 	cd "$ROOT" &&
-		DEPLOY_APPROVAL_TOKEN="correct-token" \
 		bash scripts/deploy-gate.sh "$DEPLOY_TARGET" --batch e2e --deploy-args "--local --deploy-only"
 ) >"$GATE_APPROVED_OUT" 2>&1
 GATE_APPROVED_EXIT=$?
-echo "  gate (matching token) exit: $GATE_APPROVED_EXIT"
+echo "  gate (plain invocation) exit: $GATE_APPROVED_EXIT"
 if [ "$GATE_APPROVED_EXIT" -eq 0 ]; then
-	pass "gate approved with a matching token"
+	pass "gate runs the deploy script with no approval step (exit 0)"
 else
-	fail "expected exit 0 for matching token (got $GATE_APPROVED_EXIT)"
+	fail "expected exit 0 for plain invocation (got $GATE_APPROVED_EXIT)"
 	tail -n 15 "$GATE_APPROVED_OUT" >&2
 fi
 if [ -f "$DEPLOY_TARGET/.e2e-deploy-ran" ] && grep -q "args=\[--local --deploy-only\]" "$DEPLOY_TARGET/.e2e-deploy-ran"; then
-	pass "fake deploy script invoked only after approval, with forwarded args"
+	pass "fake deploy script invoked automatically, with forwarded args"
 else
-	fail "expected deploy marker with forwarded args after approval"
+	fail "expected deploy marker with forwarded args"
 	[ -f "$DEPLOY_TARGET/.e2e-deploy-ran" ] && cat "$DEPLOY_TARGET/.e2e-deploy-ran" >&2 || true
-fi
-
-# 8c. One-time approval file mode (no token).
-rm -f "$DEPLOY_TARGET/.e2e-deploy-ran"
-mkdir -p "$DEPLOY_TARGET/.worktrees"
-touch "$DEPLOY_TARGET/.worktrees/.deploy-approved-e2e"
-GATE_FILE_OUT="$(mktemp "$TMPDIR/headlesscode-e2e4-gate-file-XXXXXX.out")"
-(
-	cd "$ROOT" &&
-		env -u DEPLOY_APPROVAL_TOKEN \
-			bash scripts/deploy-gate.sh "$DEPLOY_TARGET" --batch e2e
-) >"$GATE_FILE_OUT" 2>&1
-GATE_FILE_EXIT=$?
-echo "  gate (approval file) exit: $GATE_FILE_EXIT"
-if [ "$GATE_FILE_EXIT" -eq 0 ] && [ -f "$DEPLOY_TARGET/.e2e-deploy-ran" ]; then
-	pass "one-time approval file (touch .deploy-approved-<batch>) approves"
-else
-	fail "approval file mode should approve + invoke deploy"
-	tail -n 15 "$GATE_FILE_OUT" >&2
 fi
 
 # 8d. Path safety: deploy script escaping the repo root is refused.
@@ -427,7 +380,6 @@ rm -f "$DEPLOY_TARGET/.e2e-deploy-ran"
 GATE_ESCAPE_OUT="$(mktemp "$TMPDIR/headlesscode-e2e4-gate-escape-XXXXXX.out")"
 (
 	cd "$ROOT" &&
-		DEPLOY_APPROVAL_TOKEN="correct-token" \
 		bash scripts/deploy-gate.sh "$DEPLOY_TARGET" --batch e2e --deploy-script "../../../../tmp/evil-deploy.sh"
 ) >"$GATE_ESCAPE_OUT" 2>&1
 GATE_ESCAPE_EXIT=$?
@@ -443,7 +395,6 @@ fi
 GATE_MISSING_OUT="$(mktemp "$TMPDIR/headlesscode-e2e4-gate-missing-XXXXXX.out")"
 (
 	cd "$ROOT" &&
-		DEPLOY_APPROVAL_TOKEN="correct-token" \
 		bash scripts/deploy-gate.sh "$DEPLOY_TARGET" --batch e2e --deploy-script "scripts/nope.sh"
 ) >"$GATE_MISSING_OUT" 2>&1
 GATE_MISSING_EXIT=$?
@@ -457,7 +408,6 @@ fi
 
 # ── 9. orchestrate --deploy wiring ───────────────────────────────────────────
 echo "== [9/10] orchestrate --deploy wiring =="
-printf '%s\n' "correct-token" > "$FIXTURE/.deploy-approval"
 rm -f "$FIXTURE/.e2e-deploy-ran"
 
 # The pre-spawn collision check (added in 0955d5d) refuses to re-run
@@ -469,7 +419,7 @@ WT1_BRANCH="issues/w1-$(date +%Y-%m-%d)"
 git -C "$FIXTURE" worktree remove --force "$FIXTURE/.worktrees/w1" 2>/dev/null || true
 git -C "$FIXTURE" branch -D "$WT1_BRANCH" 2>/dev/null || true
 
-# 9a. Round already passing + matching token -> gate approves, deploy invoked.
+# 9a. Passing round -> deploy runs automatically, fake deploy invoked.
 ORCH2_OUT="$(mktemp "$TMPDIR/headlesscode-e2e4-orch2-XXXXXX.out")"
 (
 	cd "$ROOT" &&
@@ -477,25 +427,24 @@ ORCH2_OUT="$(mktemp "$TMPDIR/headlesscode-e2e4-orch2-XXXXXX.out")"
 		OPENROUTER_BASE_URL="http://127.0.0.1:$AUTO_PORT" \
 		HEADLESSCODE_ROOT="$ROOT" \
 		ALLOW_UNINDEXED=1 \
-		DEPLOY_APPROVAL_TOKEN="correct-token" \
 		npx tsx src/cli.ts orchestrate --repo "$FIXTURE" --issues-json "$ISSUES_JSON" \
 			--qa --qa-mode qa-agent --deploy --deploy-args "--local --deploy-only" --poll-interval-ms 200
 ) >"$ORCH2_OUT" 2>&1
 ORCH2_EXIT=$?
-echo "  orchestrate --deploy (approved) exit: $ORCH2_EXIT"
+echo "  orchestrate --deploy exit: $ORCH2_EXIT"
 if [ "$ORCH2_EXIT" -eq 0 ] &&
-	grep -q "deploy approved by the gate and executed" "$ORCH2_OUT" &&
+	grep -q "deploy executed" "$ORCH2_OUT" &&
 	[ -f "$FIXTURE/.e2e-deploy-ran" ] &&
 	grep -q "args=\[--local --deploy-only\]" "$FIXTURE/.e2e-deploy-ran"; then
-	pass "orchestrate --deploy ran the gate and invoked the fake deploy after approval"
+	pass "orchestrate --deploy invoked the fake deploy automatically"
 else
-	fail "orchestrate --deploy should approve + invoke the fake deploy (exit $ORCH2_EXIT)"
+	fail "orchestrate --deploy should invoke the fake deploy (exit $ORCH2_EXIT)"
 	tail -n 25 "$ORCH2_OUT" >&2
 fi
 
-# 9b. Wrong token -> gate DENIES, orchestrate returns 1, deploy NOT invoked.
+# 9b. A second --deploy run re-invokes the deploy (nothing to approve).
 ORCH2_MARKER_LINES="$(wc -l < "$FIXTURE/.e2e-deploy-ran" 2>/dev/null || echo 0)"
-# 9a's round left a fresh .worktrees/w1 + branch — clear them for the denied
+# 9a's round left a fresh .worktrees/w1 + branch — clear them for the
 # re-run too.
 git -C "$FIXTURE" worktree remove --force "$FIXTURE/.worktrees/w1" 2>/dev/null || true
 git -C "$FIXTURE" branch -D "$WT1_BRANCH" 2>/dev/null || true
@@ -506,19 +455,18 @@ ORCH3_OUT="$(mktemp "$TMPDIR/headlesscode-e2e4-orch3-XXXXXX.out")"
 		OPENROUTER_BASE_URL="http://127.0.0.1:$AUTO_PORT" \
 		HEADLESSCODE_ROOT="$ROOT" \
 		ALLOW_UNINDEXED=1 \
-		DEPLOY_APPROVAL_TOKEN="wrong-token" \
 		npx tsx src/cli.ts orchestrate --repo "$FIXTURE" --issues-json "$ISSUES_JSON" \
 			--qa --qa-mode qa-agent --deploy --poll-interval-ms 200
 ) >"$ORCH3_OUT" 2>&1
 ORCH3_EXIT=$?
-echo "  orchestrate --deploy (denied) exit: $ORCH3_EXIT"
+echo "  orchestrate --deploy (second run) exit: $ORCH3_EXIT"
 ORCH3_MARKER_LINES="$(wc -l < "$FIXTURE/.e2e-deploy-ran" 2>/dev/null || echo 0)"
-if [ "$ORCH3_EXIT" -eq 1 ] &&
-	grep -q "deploy DENIED by the human-approval gate" "$ORCH3_OUT" &&
-	[ "$ORCH3_MARKER_LINES" = "$ORCH2_MARKER_LINES" ]; then
-	pass "orchestrate --deploy with a wrong token is a hard stop: exit 1, deploy NOT invoked"
+if [ "$ORCH3_EXIT" -eq 0 ] &&
+	grep -q "deploy executed" "$ORCH3_OUT" &&
+	[ "$ORCH3_MARKER_LINES" -gt "$ORCH2_MARKER_LINES" ]; then
+	pass "second orchestrate --deploy re-invokes the deploy with no approval"
 else
-	fail "orchestrate --deploy should deny on wrong token (exit $ORCH3_EXIT, marker $ORCH2_MARKER_LINES -> $ORCH3_MARKER_LINES)"
+	fail "second orchestrate --deploy should re-invoke (exit $ORCH3_EXIT, marker $ORCH2_MARKER_LINES -> $ORCH3_MARKER_LINES)"
 	tail -n 25 "$ORCH3_OUT" >&2
 fi
 

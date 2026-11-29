@@ -10,9 +10,11 @@
  */
 
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import * as fs from "node:fs/promises"
 import * as os from "node:os"
 import * as path from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 
 import { executeTool } from "../tool-exec.js"
 import { startDashboardServer } from "../server.js"
@@ -104,6 +106,59 @@ async function testPathEscapingReadIsRefused(): Promise<void> {
 	}
 }
 
+/**
+ * Regression test for issue #186: `executeTool` must dispose AFTER the
+ * execute settles. Before the fix, `executor.dispose()` ran synchronously
+ * in a `finally` around the still-pending promise — clearing an empty
+ * background set while the child was still spawning — so a timed-out
+ * `execute_command` child was orphaned past the call. After the fix the
+ * timed-out child is reaped before `executeTool` resolves.
+ */
+async function testTimedOutChildIsReapedAfterSettle(): Promise<void> {
+	const ws = await mkTmpWorkspace("hc-tool-exec-reap-")
+	try {
+		// `exec -a` gives the sleeper a unique argv[0] so the reap check
+		// below can't match unrelated processes.
+		const unique = `hc-reap-${process.pid}-${Date.now()}`
+		// Prove `ps` works in this environment FIRST — the reap assertion
+		// below must be evidence, never a vacuous pass.
+		const psProbe = execFileSync("ps", ["-eo", "args"], { encoding: "utf-8" })
+		assert.ok(psProbe.length > 0, "ps -eo args must return output in this environment")
+		const result = await executeTool({
+			workspace: ws,
+			name: "execute_command",
+			args: { command: `exec -a ${unique} sleep 60`, timeout: 1 },
+		})
+		assert.match(result.content, /timed out/i)
+		const deadline = Date.now() + 5000
+		let leftover = ""
+		while (Date.now() < deadline) {
+			leftover = liveProcessLines(unique)
+			if (!leftover) {
+				break
+			}
+			await sleep(100)
+		}
+		assert.equal(leftover, "", `timed-out child must be reaped, still running: ${leftover}`)
+	} finally {
+		await fs.rm(ws, { recursive: true, force: true })
+	}
+}
+
+/** `ps` lines mentioning `marker`, or "" when none (or ps is unavailable). */
+function liveProcessLines(marker: string): string {
+	let out: string
+	try {
+		out = execFileSync("ps", ["-eo", "args"], { encoding: "utf-8" })
+	} catch {
+		return ""
+	}
+	return out
+		.split("\n")
+		.filter((line) => line.includes(marker))
+		.join("\n")
+}
+
 async function testUnknownToolIsError(): Promise<void> {
 	const ws = await mkTmpWorkspace("hc-tool-exec-unknown-")
 	try {
@@ -187,6 +242,7 @@ async function testHttpEndpointRejectsBadBody(): Promise<void> {
 
 const tests: Array<[string, () => Promise<void>]> = [
 	["execute_command runs and returns output", testExecuteCommandRunsAndReturnsOutput],
+	["timed-out execute_command child is reaped after settle (#186)", testTimedOutChildIsReapedAfterSettle],
 	["denied command (HEADLESSCODE_DENIED_COMMANDS) is refused", testDeniedCommandIsRefused],
 	["path-escaping read_file is refused", testPathEscapingReadIsRefused],
 	["unknown tool returns Unknown tool error", testUnknownToolIsError],

@@ -99,7 +99,6 @@ import type { SkillRegistry } from "../skills/registry.js"
 import { readEnabledSkillRoots } from "../skills/store.js"
 import { findMatchingPattern } from "../permissions/protected-files.js"
 import { createExtension, extensionBundleDigest, listExtensions, loadExtension, validateExtensionBundle } from "../extensions/registry.js"
-import type { ExtensionRevision, ExtensionSummary } from "../extensions/registry.js"
 import { isExtensionToolName, appendExtensionTools } from "../extensions/tools.js"
 import { SessionExtensionRuntime } from "../extensions/runtime.js"
 import { extractEmbeddedToolCall, parseToolCalls } from "./parser.js"
@@ -110,11 +109,45 @@ import {
 	isReadOnlyEquivalentShellCommand,
 	toolCallPathArg,
 } from "./tool-classes.js"
-import { MAX_BATCH_CALLS } from "../tools/batch.js"
+import {
+	artifactRejectionNudgeMessage,
+	boundedExtensionJson,
+	combineAbortSignals,
+	estimateTokenSize,
+	extensionIdentity,
+	extensionSummaryData,
+	hasExecutorWorkspaceWriteTool,
+	hasWorkspaceWriteTool,
+	immutableBoundaryArguments,
+	isReadOnlyDirectCall,
+	isReadOnlyTurnCall,
+	messagesPrefixEquals,
+	sameToolNames,
+	stripSupersededReasoning,
+} from "./loop-helpers.js"
 // Re-exported: engine tests import the shell classifier from loop.js.
 export { isReadOnlyEquivalentShellCommand }
+// Re-exported: pure loop helpers live in ./loop-helpers.js (#184); loop.ts
+// keeps this facade so existing `from "../loop.js"` imports keep working.
+export {
+	artifactRejectionNudgeMessage,
+	boundedExtensionJson,
+	combineAbortSignals,
+	estimateTokenSize,
+	extensionIdentity,
+	extensionSummaryData,
+	hasExecutorWorkspaceWriteTool,
+	hasWorkspaceWriteTool,
+	immutableBoundaryArguments,
+	isReadOnlyDirectCall,
+	isReadOnlyTurnCall,
+	messagesPrefixEquals,
+	sameToolNames,
+	stripSupersededReasoning,
+} from "./loop-helpers.js"
 import { normalizeMcpToolName } from "../vendor/zoo-code/src/utils/mcp-name.js"
 import { getMcpServerTools } from "../vendor/zoo-code/src/core/prompts/tools/native-tools/mcp_server.js"
+import { mcpResourceHandlers, mcpResourceToolsForMode } from "./mcp-resources.js"
 import {
 	appendBatchTool,
 	appendBrowserActionTool,
@@ -170,21 +203,6 @@ import { writeHandoffSummary } from "./handoff.js"
 import type { EvidenceInput, EvidenceJournal } from "../evidence/types.js"
 import { canonicalJson, sha256 } from "../evidence/canonical.js"
 
-export function combineAbortSignals(signals: readonly (AbortSignal | undefined)[]): { signal: AbortSignal; dispose: () => void } {
-	const controller = new AbortController()
-	const listeners: Array<{ signal: AbortSignal; listener: () => void }> = []
-	for (const signal of signals) {
-		if (!signal) continue
-		if (signal.aborted) {
-			controller.abort(signal.reason)
-			break
-		}
-		const listener = (): void => controller.abort(signal.reason)
-		signal.addEventListener("abort", listener, { once: true })
-		listeners.push({ signal, listener })
-	}
-	return { signal: controller.signal, dispose: () => listeners.forEach(({ signal, listener }) => signal.removeEventListener("abort", listener)) }
-}
 import {
 	isLazyToolCatalogEnabled,
 	LIST_TOOLS_NAME,
@@ -203,19 +221,6 @@ import { getModeBySlug, modes } from "../vendor/zoo-code/src/shared/modes.js"
 export const DEFAULT_MAX_PAUSE_MS = 2 * 60 * 60 * 1000
 /** Default pause marker poll interval, ms (same cadence as decision escalation). */
 export const DEFAULT_PAUSE_POLL_INTERVAL_MS = 5_000
-
-/** Monitor observations cannot mutate nested tool arguments or share their references. */
-export function immutableBoundaryArguments(args: Record<string, unknown>): Readonly<Record<string, unknown>> {
-	const copy = structuredClone(args)
-	const pending: unknown[] = [copy]
-	while (pending.length > 0) {
-		const value = pending.pop()
-		if (value === null || typeof value !== "object") continue
-		for (const child of Object.values(value)) pending.push(child)
-		Object.freeze(value)
-	}
-	return copy
-}
 
 /** Marker basenames, relative to the workspace root (see src/tools/executor.ts's marker idiom). */
 const PAUSE_REQUESTED_FILENAME = ".harness.pause-requested"
@@ -354,58 +359,7 @@ export const DEFAULT_MAX_TOKENS = 32_768
  * so a legitimately read-heavy task only trips this if it never produces
  * anything for a very long time.
  */
-/** Tool names that count as "blind tree-walking" for the guardrail above. */
-const READ_ONLY_TOOL_NAMES = new Set(["list_files", "read_file", "search_files"])
-
-/** Direct-call read-only test shared by top-level calls and batch children. */
-export function isReadOnlyDirectCall(call: { name: string; args: Record<string, unknown> }): boolean {
-	return (
-		READ_ONLY_TOOL_NAMES.has(call.name) ||
-		(call.name === "execute_command" &&
-			typeof call.args.command === "string" &&
-			isReadOnlyEquivalentShellCommand(call.args.command))
-	)
-}
-
-/**
- * Whether one top-level turn call counts as read-only for the blind
- * tree-walking guardrail. A `batch` turn counts iff its inner `calls` list
- * is a non-empty, well-formed, non-nested batch within the MAX_BATCH_CALLS
- * cap whose every child passes
- * the same direct-call test above (including read-only-equivalent shell
- * commands). Empty, malformed, oversized, or nested batches — and batches mixing in
- * any productive child — count as productive so they reset the streak.
- */
-export function isReadOnlyTurnCall(call: { name: string; args: Record<string, unknown> }): boolean {
-	if (call.name !== "batch") {
-		return isReadOnlyDirectCall(call)
-	}
-	const raw = call.args.calls
-	if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_BATCH_CALLS) {
-		return false
-	}
-	for (const item of raw) {
-		if (typeof item !== "object" || item === null || Array.isArray(item)) {
-			return false
-		}
-		const record = item as Record<string, unknown>
-		const tool = record["tool"]
-		if (typeof tool !== "string" || tool.trim() === "") {
-			return false
-		}
-		if (tool === "batch") {
-			return false
-		}
-		const subArgs = record["args"] ?? {}
-		if (typeof subArgs !== "object" || subArgs === null || Array.isArray(subArgs)) {
-			return false
-		}
-		if (!isReadOnlyDirectCall({ name: tool, args: subArgs as Record<string, unknown> })) {
-			return false
-		}
-	}
-	return true
-}
+/** Read-only guardrail helpers live in ./loop-helpers.js (#184). */
 
 /**
  * Identical-consecutive-call guardrail: a local model was repeatedly
@@ -516,23 +470,7 @@ const DAEMON_EMPTY_REPLY_FALLBACK_TEXTS = [
 ]
 
 
-/**
- * Artifact-gate rejection guardrail (issue #152) — see
- * DEFAULT_ARTIFACT_REJECTION_NUDGE_THRESHOLD's doc comment for the real
- * failure shape this addresses.
- */
-export function artifactRejectionNudgeMessage(streak: number, relativePath: string): string {
-	return (
-		`Your last ${streak} attempts to complete this task were rejected for the same reason, and each time you ` +
-		`edited '${relativePath}' without making any read_file call in between. Adding a citation-shaped string or a ` +
-		`section heading does NOT satisfy this requirement unless it reflects something real you actually verified — ` +
-		`a citation with a real line number but a wrong description of what's there, or a section heading with ` +
-		`placeholder content, is worse than not having it at all. Before your next edit: use read_file on the real ` +
-		`source file(s) you intend to cite, confirm exactly what's at that line, and only then write content that ` +
-		`genuinely reflects it. Do not just patch in the missing surface feature again.`
-	)
-}
-
+/** Artifact-gate rejection nudge lives in ./loop-helpers.js (#184). */
 
 /**
  * Tool-call classification (S3 partition, edit-target extraction, the
@@ -560,29 +498,7 @@ const SAME_FILE_BATCH_DIAGNOSIS =
  * (the executor's own safeTarget is) — a mis-extraction only skips a
  * diagnosis, never blocks anything.
  */
-/**
- * (T1) Strip reasoning from every assistant history message except the most
- * recent one. Native DeepSeek only needs reasoning echoed on the
- * IMMEDIATELY-PRECEDING assistant message in an active tool-call chain — older
- * echoes are pure token cost on every subsequent request (the whole history is
- * re-sent). Tool and user messages are never touched. Mutates `messages` in
- * place: the caller pushes the new assistant message FIRST, so "most recent"
- * is the message that must keep its reasoning for the next request.
- */
-export function stripSupersededReasoning(messages: ChatMessage[]): void {
-	let lastAssistant = -1
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i].role === "assistant") {
-			lastAssistant = i
-			break
-		}
-	}
-	for (let i = 0; i < messages.length; i++) {
-		if (i !== lastAssistant && messages[i].role === "assistant" && messages[i].reasoning !== undefined) {
-			messages[i].reasoning = undefined
-		}
-	}
-}
+/** Reasoning-strip helper lives in ./loop-helpers.js (#184). */
 
 /**
  * A real file:line-shaped citation — e.g. `src/engine/loop.ts:123` or
@@ -1883,6 +1799,18 @@ export class HeadlessSession {
 				const normalizedName = normalizeMcpToolName(functionName)
 				if (normalizedName !== functionName) this.executor.register(normalizedName, handler)
 			}
+			// MCP resources (#192): same session/hub lifecycle as the
+			// per-server tools above — the handlers ride the hub's
+			// clients, so the session-end mcpHub.dispose() below closes
+			// them with no extra teardown. Restricted sessions (explicit
+			// config.tools) skip this whole block, so they gain no
+			// resource capabilities either.
+			const mcpHub = this.mcpHub
+			if (mcpHub) {
+				for (const { name, handler } of mcpResourceHandlers(mcpHub)) {
+					this.executor.register(name, handler)
+				}
+			}
 		}
 		const buildPrompt = isLeanSystemPromptEnabled() ? buildLeanSystemPrompt : buildSystemPrompt
 		const systemPrompt =
@@ -1908,7 +1836,7 @@ export class HeadlessSession {
 		// sessions don't carry a describe_image schema they'd error on).
 		let tools = this.config.tools ?? selectToolsForMode(mode, customModes)
 		const modeConfig = getModeBySlug(mode, customModes) ?? modes.find((item) => item.slug === mode) ?? modes[0]
-		if (this.config.tools === undefined) tools = [...tools, ...mcpToolsForMode(this.mcpHub, modeConfig)]
+		if (this.config.tools === undefined) tools = [...tools, ...mcpToolsForMode(this.mcpHub, modeConfig), ...mcpResourceToolsForMode(this.mcpHub, modeConfig)]
 		if (this.executor.has("browser_action")) {
 			tools = appendBrowserActionTool(tools)
 		}
@@ -3881,13 +3809,25 @@ export class HeadlessSession {
 			// this tool alongside other tools in the same message turn." The
 			// tool handler only ever sees its own args (ToolExecutor.execute is
 			// per-call), so only this loop — which sees the whole `calls`
-			// batch — can enforce it. new_task calls are refused with a normal
-			// tool error while every sibling call in the turn still executes
-			// (the refusal counts toward consecutiveMistakes like any other).
+			// batch — can enforce it. A new_task with a REAL work sibling is
+			// refused with a normal tool error while that sibling still
+			// executes (the refusal counts toward consecutiveMistakes like
+			// any other). Exception (#195): a same-turn attempt_completion
+			// is NOT a real sibling — the completion is the call that gets
+			// refused instead (see refusedCompletionIds below), so the child
+			// still runs and the next attempt_completion is judged against
+			// its actual result. Refusing both would silently drop the
+			// delegation while reporting success.
 			const refusedNewTaskIds = new Set<string>()
 			if (calls.length > 1 && calls.some((call) => call.name === "new_task")) {
 				for (const call of calls) {
-					if (call.name === "new_task") {
+					if (call.name !== "new_task") {
+						continue
+					}
+					const hasRealSibling = calls.some(
+						(other) => other.id !== call.id && other.name !== "attempt_completion",
+					)
+					if (hasRealSibling) {
 						refusedNewTaskIds.add(call.id)
 					}
 				}
@@ -4961,9 +4901,11 @@ export class HeadlessSession {
 					resultContent = `[Error] Failed to parse arguments for tool '${call.name}': ${call.parseError}. Raw arguments: ${call.rawArguments}`
 					isError = true
 				} else if (refusedNewTaskIds.has(call.id)) {
-					// new_task was called alongside other tools this turn — refuse
-					// it (per the vendored tool description) WITHOUT executing it,
-					// while siblings below execute normally.
+					// new_task was called alongside other REAL tools this turn —
+					// refuse it (per the vendored tool description) WITHOUT
+					// executing it, while siblings below execute normally. A
+					// same-turn attempt_completion alone does NOT land here
+					// (see the refusal-set construction above).
 					resultContent =
 						"[Error] new_task MUST be called alone — do not call it alongside other tools in the same message turn. Re-issue new_task as the ONLY tool call in its own turn."
 					isError = true
@@ -5960,7 +5902,7 @@ export class HeadlessSession {
 		let newTools = this.config.tools ?? selectToolsForMode(modeSlug, this.customModes)
 		const targetModeConfig =
 			getModeBySlug(modeSlug, this.customModes) ?? modes.find((item) => item.slug === modeSlug) ?? modes[0]
-		if (this.config.tools === undefined) newTools = [...newTools, ...mcpToolsForMode(this.mcpHub, targetModeConfig)]
+		if (this.config.tools === undefined) newTools = [...newTools, ...mcpToolsForMode(this.mcpHub, targetModeConfig), ...mcpResourceToolsForMode(this.mcpHub, targetModeConfig)]
 		// Same executor.gated non-vendored appends as run() — see the comment
 		// there (T2/T3: a session never carries a schema its executor can't run).
 		if (this.executor.has("browser_action")) {
@@ -6286,14 +6228,7 @@ export class HeadlessSession {
 	}
 }
 
-/**
- * (T2/T3 measure-first) Approximate token count from a character count using
- * the standard ~4 chars/token heuristic. Used for prefix-size logging, never
- * for billing or condensation sizing (those use real usage data).
- */
-export function estimateTokenSize(chars: number): number {
-	return Math.ceil(chars / 4)
-}
+/** Token-size heuristic lives in ./loop-helpers.js (#184). */
 
 /**
  * Best-effort one-line summary of a tool call's key argument, purely for
@@ -6370,77 +6305,7 @@ export function summarizeToolArg(name: string, args: Record<string, unknown>): s
 /** Batch size for truncateHistory's eviction — see its own doc comment for why. */
 export const TRUNCATION_BATCH_SIZE = 10
 
-/**
- * True when two tool lists advertise the same set of tool names (sorted name
- * comparison — cheap and sufficient). Used by switch_mode to detect that the
- * target mode's effective tool set equals the current one, in which case the
- * system prompt / messages[0] are left untouched so the provider's cached
- * prompt prefix survives the switch.
- */
-function hasWorkspaceWriteTool(tools: readonly ChatTool[]): boolean {
-	const writers = new Set(["write_to_file", "apply_diff", "search_replace", "edit_file", "set_indentation"])
-	return tools.some((tool) => tool.type === "function" && writers.has(tool.function.name))
-}
-
-function hasExecutorWorkspaceWriteTool(executor: ToolExecutor): boolean {
-	return ["write_to_file", "apply_diff", "search_replace", "edit_file", "set_indentation"].some((name) => executor.has(name))
-}
-
-function extensionIdentity(revision: ExtensionRevision): { kind: "skill" | "tool" | "mcp"; id: string; digest: string } {
-	return { kind: revision.manifest.kind, id: revision.manifest.id, digest: revision.digest }
-}
-
-function extensionSummaryData(summary: ExtensionSummary): { manifest: ExtensionSummary["manifest"]; digest: string } {
-	return { manifest: summary.manifest, digest: summary.digest }
-}
-
-function boundedExtensionJson(value: unknown): string {
-	const serialized = JSON.stringify(value)
-	if (typeof serialized !== "string" || Buffer.byteLength(serialized, "utf8") > 512 * 1024) {
-		throw new Error("extension result exceeds the 512 KiB session result limit")
-	}
-	return serialized
-}
-
-export function sameToolNames(a: ChatTool[], b: ChatTool[]): boolean {
-	const names = (tools: ChatTool[]): string[] =>
-		tools
-			.filter((t) => t.type === "function")
-			.map((t) => t.function.name)
-			.sort()
-	const na = names(a)
-	const nb = names(b)
-	if (na.length !== nb.length) {
-		return false
-	}
-	for (let i = 0; i < na.length; i++) {
-		if (na[i] !== nb[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-/**
- * Verify the stable-prefix assumption for a background condensation
- * (applyBackgroundCondense): the live history must still hold the SAME
- * message objects at [0, snapshot.length) as the snapshot the background call
- * summarized. Messages are never mutated in place once pushed (the loop only
- * appends; the one in-place mutation is the condensation splice, which
- * REPLACES whole prefix entries), so reference equality per index is
- * authoritative and cheap — no deep compare needed.
- */
-export function messagesPrefixEquals(live: ChatMessage[], snapshot: ChatMessage[]): boolean {
-	if (live.length < snapshot.length) {
-		return false
-	}
-	for (let i = 0; i < snapshot.length; i++) {
-		if (live[i] !== snapshot[i]) {
-			return false
-		}
-	}
-	return true
-}
+/** Tool-name / prefix / workspace-write / extension helpers live in ./loop-helpers.js (#184). */
 
 /**
  * Phase 1 sliding-window truncation: keep the system message and the first

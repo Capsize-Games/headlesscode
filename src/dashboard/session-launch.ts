@@ -62,6 +62,14 @@ export interface SessionStartRequest {
 	mode?: string
 	/** Optional coding model identifier forwarded to the session CLI. */
 	model?: string
+	/**
+	 * Optional idempotency key (issue #191). When present, a bounded
+	 * on-disk map (see `findIdempotentStart` / `recordIdempotentStart`)
+	 * replays the stored launch for the same key + same payload without
+	 * spawning again, and answers 409 when the same key arrives with a
+	 * DIFFERENT payload. Absent = today's behavior (always spawn).
+	 */
+	idempotencyKey?: string
 }
 
 /** Request body for POST /api/session/:id/answer. */
@@ -103,24 +111,54 @@ export const WORKTREE_OWNER_ENV = "HEADLESSCODE_DASHBOARD_WORKTREE_OWNER"
  * (`HEADLESSCODE_DASHBOARD_WORKTREE_OWNER`, e.g. "1000:1000") chowns
  * every path this call touched back to the host user; unset = skip
  * (today's behavior, for a deployment that doesn't need it).
+ *
+ * `sessionId` (issue #188) optionally scopes the worktree to one
+ * session: the path and branch gain a sanitized session suffix, so a
+ * caller that wants isolation gets its own disposable copy ALONGSIDE
+ * the shared default. Omitted = today's shared path/branch, byte for
+ * byte (existing callers and tests are unaffected).
  */
-export function ensureWorktree(worktreeRoot: string, sourceRepo: string): string {
+export function ensureWorktree(worktreeRoot: string, sourceRepo: string, sessionId?: string): string {
 	const resolvedRepo = path.resolve(sourceRepo)
 	const slug = path.basename(resolvedRepo).replace(/[^a-zA-Z0-9._-]+/g, "-") || "repo"
 	const hash = createHash("sha1").update(resolvedRepo).digest("hex").slice(0, 8)
-	const wtPath = path.join(worktreeRoot, `${slug}-${hash}`)
+	const sessionSuffix = sanitizeSessionScope(sessionId)
+	const wtPath = sessionSuffix
+		? path.join(worktreeRoot, `${slug}-${hash}-${sessionSuffix}`)
+		: path.join(worktreeRoot, `${slug}-${hash}`)
 	if (fs.existsSync(path.join(wtPath, ".git"))) {
 		return wtPath
 	}
 	fs.mkdirSync(worktreeRoot, { recursive: true })
 	const branchLeaf = `${slug}-${hash}`
-	const branch = `headlesscode-session/${branchLeaf}`
+	// Sibling (not child) of the shared branch: git cannot hold both
+	// `refs/heads/headlesscode-session/<leaf>` (the shared worktree's
+	// branch) and `.../<leaf>/s-...` (a ref with that branch as a path
+	// prefix) at once, so a nested name fails once the shared worktree
+	// exists. A `-s-<suffix>` sibling never collides with it.
+	const branch = sessionSuffix
+		? `headlesscode-session/${branchLeaf}-s-${sessionSuffix}`
+		: `headlesscode-session/${branchLeaf}`
 	execFileSync("git", ["-C", resolvedRepo, "worktree", "add", "-b", branch, wtPath], {
 		stdio: "ignore",
 		timeout: 60_000,
 	})
 	chownWorktreeArtifacts(wtPath, resolvedRepo)
 	return wtPath
+}
+
+/**
+ * Sanitize an optional session scope into a path/branch-safe suffix, or
+ * "" when no scoping was requested. Capped so over-long ids can't push
+ * worktree paths past filesystem limits; the full id stays unique enough
+ * at this width for per-session disposables.
+ */
+function sanitizeSessionScope(sessionId: string | undefined): string {
+	if (sessionId === undefined) {
+		return ""
+	}
+	const clean = sessionId.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
+	return clean.slice(0, 32)
 }
 
 /**
@@ -210,7 +248,7 @@ export function validateSessionStartBody(body: unknown): string | undefined {
 	if (body === null || typeof body !== "object" || Array.isArray(body)) {
 		return "body must be a JSON object"
 	}
-	const { task, repo, mode, model } = body as Record<string, unknown>
+	const { task, repo, mode, model, idempotencyKey } = body as Record<string, unknown>
 	if (typeof task !== "string" || task.trim() === "") {
 		return "missing or empty 'task' — provide the prompt text to run"
 	}
@@ -223,12 +261,240 @@ export function validateSessionStartBody(body: unknown): string | undefined {
 	if (model !== undefined && !isValidModelIdentifier(model)) {
 		return "'model' must be a valid identifier of at most 255 characters"
 	}
+	if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || idempotencyKey.trim() === "")) {
+		return "'idempotencyKey' must be a non-empty string"
+	}
 	return undefined
 }
 
 function isValidModelIdentifier(value: unknown): value is string {
 	return typeof value === "string" &&
 		/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,254}$/.test(value.trim())
+}
+
+/**
+ * Bounded on-disk idempotency map for POST /api/session/start (issue
+ * #191). One JSON array at `<repo>/.headlesscode/
+ * session-start-idempotency.json`, capped at IDEMPOTENCY_MAX_ENTRIES
+ * (FIFO eviction of the oldest record) so a long-lived dashboard can't
+ * grow it without bound. Reads are tolerant — a missing or corrupt file
+ * reads as empty and gets rewritten on the next record. Writes are
+ * last-writer-wins (cooperative cache, not a transaction log); the
+ * /api/session/start handler re-checks under the session lock, so the
+ * only loss is a dropped older entry under concurrent writers.
+ */
+export interface SessionStartIdempotencyEntry {
+	key: string
+	task: string
+	mode: string
+	repo: string
+	sessionId: string
+	pid: number
+	workspace: string
+	recordedAt: string
+}
+
+/** Maximum records kept in the on-disk idempotency map. */
+export const IDEMPOTENCY_MAX_ENTRIES = 200
+
+/** Map file location for `repo` (exported for tests). */
+export function idempotencyMapPath(repo: string): string {
+	return path.join(path.resolve(repo), ".headlesscode", "session-start-idempotency.json")
+}
+
+/** Read the stored entries for `repo`; missing/corrupt reads as empty. */
+export function readIdempotencyMap(repo: string): SessionStartIdempotencyEntry[] {
+	let raw: string
+	try {
+		raw = fs.readFileSync(idempotencyMapPath(repo), "utf-8")
+	} catch {
+		return []
+	}
+	try {
+		const parsed: unknown = JSON.parse(raw)
+		if (!Array.isArray(parsed)) {
+			return []
+		}
+		return parsed.filter(
+			(e): e is SessionStartIdempotencyEntry =>
+				typeof e === "object" &&
+				e !== null &&
+				typeof (e as { key?: unknown }).key === "string" &&
+				typeof (e as { sessionId?: unknown }).sessionId === "string",
+		)
+	} catch {
+		return []
+	}
+}
+
+/** Find the stored launch for `key` under `repo`, if any. */
+export function findIdempotentStart(repo: string, key: string): SessionStartIdempotencyEntry | undefined {
+	return readIdempotencyMap(repo).find((e) => e.key === key)
+}
+
+export interface IdempotentReplay {
+	/** The stored launch when key + payload both match (replay, no spawn). */
+	entry?: SessionStartIdempotencyEntry
+	/** True when the key exists with a DIFFERENT payload (caller: 409). */
+	conflict: boolean
+}
+
+/**
+ * Match `key` + launch payload against the stored map. `mode` must be the
+ * RESOLVED mode (default already applied) and `repo` the effective repo
+ * string the handler resolved, so `undefined`-mode and default-mode
+ * requests compare equal.
+ */
+export function replayIdempotentStart(
+	repo: string,
+	key: string,
+	task: string,
+	mode: string,
+): IdempotentReplay {
+	const entry = findIdempotentStart(repo, key)
+	if (!entry) {
+		return { conflict: false }
+	}
+	const same =
+		entry.task === task && entry.mode === mode && path.resolve(entry.repo) === path.resolve(repo)
+	if (same) {
+		return { entry, conflict: false }
+	}
+	return { conflict: true }
+}
+
+/**
+ * Record a launch under `key`, evicting the oldest entries past the cap.
+ * Re-recording an existing key replaces it (latest receipt wins).
+ */
+export function recordIdempotentStart(repo: string, entry: Omit<SessionStartIdempotencyEntry, "recordedAt">): void {
+	const file = idempotencyMapPath(repo)
+	fs.mkdirSync(path.dirname(file), { recursive: true })
+	const kept = readIdempotencyMap(repo).filter((e) => e.key !== entry.key)
+	kept.push({ ...entry, recordedAt: new Date().toISOString() })
+	const bounded = kept.slice(-IDEMPOTENCY_MAX_ENTRIES)
+	fs.writeFileSync(file, JSON.stringify(bounded, null, 2) + "\n", "utf-8")
+}
+
+/**
+ * Cooperative start lock for POST /api/session/start (issue #189).
+ *
+ * The lock serializes CONCURRENT starts against the same workspace — the
+ * short critical section (idempotency re-check + spawn + record) — so two
+ * simultaneous identical requests can't both spawn. It is NOT a session-
+ * lifetime lease: the detached child outlives the holder by design, and no
+ * dashboard process watches it to release at exit, so holding across the
+ * run would wedge every later start behind a live-but-unrelated pid.
+ *
+ * Protocol: `<workspace>/.headlesscode/session.lock` holds
+ * `{ pid, startedAt }`, created atomically (`wx` — losers of a
+ * simultaneous create get EEXIST and read the winner). A holder whose pid
+ * is no longer alive is stale (a crash between acquire and release) and is
+ * reclaimed by overwriting. Set HEADLESSCODE_DASHBOARD_NO_SESSION_LOCK to
+ * any value to skip acquisition (read-only deployments that never launch).
+ */
+
+/** Lock filename relative to the session's workspace root. */
+const SESSION_LOCK_FILENAME = ".headlesscode/session.lock"
+
+/** Env opt-out for read-only deployments (any value disables the lock). */
+export const SESSION_LOCK_DISABLE_ENV = "HEADLESSCODE_DASHBOARD_NO_SESSION_LOCK"
+
+/** True when the session-lock opt-out env is set. */
+export function sessionLockDisabled(): boolean {
+	const v = process.env[SESSION_LOCK_DISABLE_ENV]
+	return v !== undefined && v !== ""
+}
+
+/** Lock file location for `workspaceRoot` (exported for tests). */
+export function sessionLockPath(workspaceRoot: string): string {
+	return path.join(path.resolve(workspaceRoot), SESSION_LOCK_FILENAME)
+}
+
+/** Parsed lock content, or undefined when absent/unreadable. */
+function readSessionLockFile(lockFile: string): { pid: unknown } | undefined {
+	let raw: string
+	try {
+		raw = fs.readFileSync(lockFile, "utf-8")
+	} catch {
+		return undefined
+	}
+	try {
+		const parsed: unknown = JSON.parse(raw)
+		if (typeof parsed === "object" && parsed !== null) {
+			return parsed as { pid: unknown }
+		}
+	} catch {
+		// Unparseable = not a lock we can honor; the acquirer reclaims it.
+	}
+	return undefined
+}
+
+/** True when `pid` names a currently-live process. */
+function isPidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0)
+		return true
+	} catch {
+		return false
+	}
+}
+
+export interface SessionLockResult {
+	acquired: boolean
+	/** The live holder's pid when another process holds the lock. */
+	holderPid?: number
+}
+
+/**
+ * Acquire the start lock for `workspaceRoot`. Returns acquired, or
+ * held-with-holderPid when another LIVE process holds it. A lock whose
+ * holder pid is dead or unreadable is stale and gets reclaimed.
+ */
+export function acquireSessionLock(workspaceRoot: string, sessionId?: string): SessionLockResult {
+	const lockFile = sessionLockPath(workspaceRoot)
+	fs.mkdirSync(path.dirname(lockFile), { recursive: true })
+	const content =
+		JSON.stringify({
+			pid: process.pid,
+			startedAt: new Date().toISOString(),
+			...(sessionId ? { sessionId } : {}),
+		}) + "\n"
+	try {
+		fs.writeFileSync(lockFile, content, { flag: "wx", encoding: "utf-8" })
+		return { acquired: true }
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+			throw error
+		}
+	}
+	const existing = readSessionLockFile(lockFile)
+	const holderPid = typeof existing?.pid === "number" ? existing.pid : undefined
+	if (holderPid !== undefined && isPidAlive(holderPid)) {
+		return { acquired: false, holderPid }
+	}
+	// Stale (dead or unreadable holder) — reclaim by overwriting.
+	fs.writeFileSync(lockFile, content, { encoding: "utf-8" })
+	return { acquired: true }
+}
+
+/**
+ * Release the start lock held by THIS process. Never removes another
+ * process's lock (returns false when the file holds someone else's pid
+ * or is already gone).
+ */
+export function releaseSessionLock(workspaceRoot: string): boolean {
+	const lockFile = sessionLockPath(workspaceRoot)
+	const existing = readSessionLockFile(lockFile)
+	if (existing?.pid !== process.pid) {
+		return false
+	}
+	try {
+		fs.rmSync(lockFile, { force: true })
+		return true
+	} catch {
+		return false
+	}
 }
 
 /** Split a CLI command string into argv (whitespace-separated, no shell). */

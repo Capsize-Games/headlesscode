@@ -18,7 +18,10 @@ import type { FleetRepositoryBudgetLedgerOptions } from "../../rsi/fleet-reposit
 import type { OpenRouterBrokerGrant, OpenRouterCallReservation } from "../../rsi/inference-broker.js"
 import type { ActiveCampaignRun } from "../store.js"
 import { runMain, type SuiteTest } from "../../test-runner.js"
-import { requiredFleetTestRoot } from "./fleet-test-source.js"
+import {
+	shouldSkipFleetTest,
+	requiredFleetTestRoot,
+} from "./fleet-test-source.js"
 
 const key = "offline-budget-only-key-identity-source"
 const keyIdentity = createHash("sha256").update(key).digest("hex")
@@ -165,6 +168,7 @@ async function compiledRepairDefinitionGetsColdAndLiveAuthorityAndAZeroModelClai
 }
 
 async function realPythonBudgetOnlyBridgeFeedsHclAuthorityAndLocalClaim(): Promise<void> {
+	if (shouldSkipFleetTest("real Python bridge")) return
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "hcl-no-model-python-bridge-"))
 	const campaignRoot = path.join(root, ".local", "state", "fleet-security-watch", "automation", "campaign")
 	const controlPath = path.join(root, ".local", "share", "headlesscode", "campaign-control", "control.json")

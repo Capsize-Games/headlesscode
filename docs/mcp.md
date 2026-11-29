@@ -31,8 +31,20 @@ other servers; failures are included in the system prompt and logger. Tool
 errors are returned as tool errors. Server clients are closed when the session
 ends, including setup-error paths.
 
-This is tool-call support only. MCP resources, prompts, OAuth setup, per-tool
-approval, and interactive controls for enabling servers are not implemented.
+Supported: tool calls (per-server function tools) and resources.
+`mcp_list_resources` lists the resources one connected server advertises;
+`access_mcp_resource` reads a single resource URI through a named connected
+server (at most 100 resources per server). Both are exposed to modes in the
+`mcp` tool group, respecting `allowedMcpServers`, and are registered only for
+unrestricted sessions (an explicit `tools` list never gains them). Safety
+bounds: the URI is only ever resolved BY the named configured server — naming
+an unconnected server fails instead of reaching any other server or host, and
+bare paths or overlong URIs are rejected. Every read is truncated to 64K
+characters with the cut named. Server clients (tools and resources alike) are
+closed when the session ends, including setup-error paths.
+
+MCP prompts, OAuth setup, per-tool approval, and interactive controls for
+enabling servers are not implemented.
 Configured server tools may read or change data according to that server's
 capabilities. HeadlessCode's own default command execution also runs with the
 user's privileges; see [Security](../SECURITY.md).

@@ -79,6 +79,13 @@ import {
 } from "./git-sync.js"
 import { resolveModelForMode } from "../config/mode-models.js"
 import { openshellPreflight } from "../cloud/openshell-preflight.js"
+import { dockerPreflight } from "../cloud/docker-provider.js"
+import {
+	containedProviderError,
+	hasExplicitProviderFlag,
+	resolveExecutionProviderName,
+	type ExecutionProvider,
+} from "../cloud/provider.js"
 import { resolveContainedRuntimeProfile, resolveSecurityProfile, serializeResolvedContainedProfile, securityProfileDescription, type ContainedRuntimeProfile, type SecurityProfileName } from "../security/profile.js"
 import { containedControlSocketDirectory, containedControlStateDirectory, containedEvidenceSessionId, loadContainedSupervisorRuntime, validateContainedSupervisorRoots } from "../security/supervisor.js"
 import { runPreflight, runLocalPreflight, runMusePreflight, type PreflightResult, type LocalPreflightResult } from "../llm/preflight.js"
@@ -118,17 +125,15 @@ Options:
                          after its review passes; record qa {status,verdict,evidence}
   --qa-mode <slug>       Mode slug for QA sessions (default: qa-agent; the target
                          repo's .roomodes + .roo/rules-<slug>/ are spliced automatically)
-  --deploy               After all groups done + reviewed + QA passed, run the
-                         human-approval deploy gate (scripts/deploy-gate.sh) which
-                         refuses to run the repo's deploy-production.sh without
-                         explicit human approval (interactive on a TTY, token/file
-                         otherwise). Never auto-approves.
-  --deploy-args <str>    Deploy args forwarded to the deploy script after the gate
-                         approves (space-separated flags; also DEPLOY_ARGS env)
+  --deploy               After all groups done + reviewed + QA passed,
+                         automatically run the repo's deploy-production.sh via
+                         scripts/deploy-gate.sh (no human-approval step).
+  --deploy-args <str>    Deploy args forwarded to the deploy script
+                         (space-separated flags; also DEPLOY_ARGS env)
   --poll-interval-ms <n> Watcher poll interval (default: 5000)
   --memory-dir <path>    Phase 3 memory dir for workers (passed as HEADLESSCODE_MEMORY_DIR,
                          which run-worker.sh forwards as --memory-dir to each worker CLI)
-  --execution-provider <local|openshell> Worker runtime (default: local)
+  --execution-provider <local|openshell|docker> Worker runtime (default: local)
   --security-profile <local|contained>  Trust boundary (default local: runs with host authority;
                          contained: requires a pinned OpenShell profile and never falls back)
   --max-concurrent-sessions <n>  Phase 6 GLOBAL cap on concurrent sessions across
@@ -199,10 +204,6 @@ Environment:
   ORCHESTRATOR_MODE      Overrides --mode when set
   HEADLESSCODE_CLI       Overrides the spawner's CLI command
   HEADLESSCODE_MEMORY_DIR  Memory dir inherited by workers (unless --memory-dir overrides)
-  DEPLOY_APPROVAL_TOKEN  Deploy gate token (non-interactive approval; must match the
-                         token in <repo>/.deploy-approval)
-  DEPLOY_APPROVAL_FILE   Path to a one-time approval file created by a human
-                         (default: <repo>/.worktrees/.deploy-approved-<batch>)
   DEPLOY_ARGS            Deploy args forwarded to the deploy script (see --deploy-args)
   HEADLESSCODE_MAX_CONCURRENT_SESSIONS  Global concurrency cap (default 3)
   HEADLESSCODE_MAX_COST_USD / HEADLESSCODE_MAX_DURATION_MS
@@ -216,7 +217,7 @@ Environment:
 interface OrchestrateOptions {
 	repo: string
 	issues: number[]
-	executionProvider: "local" | "openshell"
+	executionProvider: ExecutionProvider
 	securityProfile?: SecurityProfileName
 	issuesJson?: string
 	/**
@@ -236,9 +237,9 @@ interface OrchestrateOptions {
 	qa: boolean
 	/** Phase 4: mode slug for QA sessions (default qa-agent). */
 	qaMode: string
-	/** Phase 4: run the human-approval deploy gate after everything passes. */
+	/** Phase 4: run the automatic deploy after everything passes. */
 	deploy: boolean
-	/** Phase 4: deploy args forwarded to the deploy script after approval. */
+	/** Phase 4: deploy args forwarded to the deploy script. */
 	deployArgs?: string
 	pollIntervalMs: number
 	memoryDir?: string
@@ -326,7 +327,9 @@ export function parseOrchestrateArgs(argv: string[]): { options: OrchestrateOpti
 	const options: OrchestrateOptions = {
 		repo: "",
 		issues: [],
-		executionProvider: process.env.HEADLESSCODE_EXECUTION_PROVIDER === "openshell" ? "openshell" : "local",
+		executionProvider: resolveExecutionProviderName(
+			process.env.HEADLESSCODE_EXECUTION_PROVIDER,
+		),
 		mode: process.env.ORCHESTRATOR_MODE ?? "code",
 		executor: undefined,
 		museModel: undefined,
@@ -377,7 +380,12 @@ export function parseOrchestrateArgs(argv: string[]): { options: OrchestrateOpti
 			}
 			case "--execution-provider": {
 				const v = next()
-				if (v !== "local" && v !== "openshell") return { options, error: "--execution-provider must be local or openshell" }
+				if (v !== "local" && v !== "openshell" && v !== "docker") {
+					return {
+						options,
+						error: "--execution-provider must be local, openshell, or docker",
+					}
+				}
 				options.executionProvider = v
 				break
 			}
@@ -585,7 +593,13 @@ export function parseOrchestrateArgs(argv: string[]): { options: OrchestrateOpti
 		return { options, error: "--muse-model requires --executor muse" }
 	}
 	if (options.securityProfile === "contained") {
-		if (options.executionProvider === "local" && argv.some((arg) => arg === "--execution-provider" || arg.startsWith("--execution-provider="))) return { options, error: "contained security profile cannot use the local execution provider" }
+		const explicitProvider = hasExplicitProviderFlag(argv)
+		if (options.executionProvider !== "openshell" && explicitProvider) {
+			return {
+				options,
+				error: containedProviderError(options.executionProvider),
+			}
+		}
 		options.executionProvider = "openshell"
 	}
 	return { options }
@@ -1151,7 +1165,7 @@ export interface BuildSpawnEnvOptions {
 	mode: string
 	executor?: AgentExecutor
 	museModel?: string
-	executionProvider?: "local" | "openshell"
+	executionProvider?: ExecutionProvider
 	/** An explicit --model flag value, if the caller passed one — always wins (resolveModelForMode rule 1). */
 	explicitModel?: string
 	memoryDir?: string
@@ -2097,6 +2111,14 @@ export async function orchestrateMain(argv: string[]): Promise<number> {
 		const issue = openshellPreflight()
 		if (issue) {
 			process.stderr.write(`headlesscode orchestrate: OpenShell preflight failed: ${issue}\n`)
+			return 2
+		}
+	} else if (!options.dryRun && options.executionProvider === "docker") {
+		const issue = dockerPreflight()
+		if (issue) {
+			process.stderr.write(
+				`headlesscode orchestrate: Docker preflight failed: ${issue}\n`,
+			)
 			return 2
 		}
 	}
@@ -3103,16 +3125,16 @@ export async function orchestrateMain(argv: string[]): Promise<number> {
 		return 1
 	}
 
-	// Phase 4: human-approval deploy gate (--deploy). Runs ONLY when every
-	// group is done, no group failed, every review is clean (when review is
-	// enabled) and every QA verdict is pass (when --qa was passed). The gate
-	// itself is a hard stop: scripts/deploy-gate.sh never invokes the repo's
-	// deploy-production.sh without explicit human approval.
+	// Phase 4: automatic deploy (--deploy). Runs ONLY when every group is
+	// done, no group failed, every review is clean (when review is enabled)
+	// and every QA verdict is pass (when --qa was passed). No human-approval
+	// step: once ready, scripts/deploy-gate.sh invokes the repo's
+	// deploy-production.sh directly.
 	if (options.deploy) {
 		const gate = deployGateReady(finalState, options)
 		if (!gate.ready) {
 			process.stderr.write(
-				`headlesscode orchestrate: deploy gate SKIPPED — ${gate.reason}. No deploy was attempted.\n`,
+				`headlesscode orchestrate: deploy SKIPPED — ${gate.reason}. No deploy was attempted.\n`,
 			)
 			return 1
 		}
@@ -3125,26 +3147,20 @@ export async function orchestrateMain(argv: string[]): Promise<number> {
 		]
 			.filter(Boolean)
 			.join(" ")
-		process.stdout.write(`[orchestrate] running deploy gate...\n`)
+		process.stdout.write(`[orchestrate] running automatic deploy...\n`)
 		// Same `bash -c` pattern as the spawn call above (no double-bash).
 		const gateResult = spawnSync("bash", ["-c", gateCmd], {
 			cwd: repo,
 			env: { ...process.env },
 			stdio: "inherit",
 		})
-		if (gateResult.status === 3) {
-			process.stderr.write(
-				"headlesscode orchestrate: deploy DENIED by the human-approval gate. deploy-production.sh was NOT run.\n",
-			)
-			return 1
-		}
 		if (gateResult.status !== 0) {
 			process.stderr.write(
-				`headlesscode orchestrate: deploy gate failed (exit ${gateResult.status}). No deploy was attempted.\n`,
+				`headlesscode orchestrate: deploy failed (exit ${gateResult.status}).\n`,
 			)
 			return 1
 		}
-		process.stdout.write("[orchestrate] deploy approved by the gate and executed.\n")
+		process.stdout.write("[orchestrate] deploy executed.\n")
 	}
 	return 0
 }
