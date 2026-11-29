@@ -10,6 +10,20 @@ import { FleetBudgetInferenceLedger } from "../fleet-budget-ledger.js"
 import { RSI_MUSE_OPENROUTER_BILLING_MODEL, RSI_MUSE_OPENROUTER_MODEL, startOpenRouterBroker } from "../inference-broker.js"
 import type { OpenRouterBrokerLimits } from "../inference-broker.js"
 
+// fleetSourceRoot (below) throws when no private Fleet checkout is
+// present; probe it here so the file SKIPs instead of failing. Function
+// declarations hoist, so calling it before its definition is safe.
+let fleetSourcePresent = true
+try {
+	fleetSourceRoot()
+} catch {
+	fleetSourcePresent = false
+}
+if (!fleetSourcePresent) {
+	console.log("SKIP fleet-budget integration: private source absent")
+	process.exit(0)
+}
+
 const fakeKey = "fleet-integration-private-test-key"
 const keyIdentity = createHash("sha256").update(fakeKey).digest("hex")
 const limits: OpenRouterBrokerLimits = {
