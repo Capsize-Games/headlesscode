@@ -1,3 +1,37 @@
+# headlesscode v1.9.17
+
+- Removed the human-approval deploy gate: `orchestrate --deploy` now runs
+  the repo's `deploy-production.sh` automatically once all groups are done,
+  reviews are clean, and QA passes. Path safety and the pre-run deployment
+  summary are unchanged.
+- Removed the orchestrator's mandatory review gate for multi-file rounds;
+  workers self-verify and merge, with the reviewer mode still available
+  opt-in.
+- Dashboard `POST /api/session/start` is idempotent via an optional
+  client-supplied key, supports per-session worktrees, serializes
+  concurrent starts with a cooperative lock, and forwards a `model`
+  selection to the session CLI.
+- MCP client now supports resources (`mcp_list_resources`) alongside tool
+  calls; prompts, OAuth, and per-tool approval remain unimplemented.
+- `orchestrate`/`watch` accept `--execution-provider docker`, and `watch`
+  gains an opt-in `--webhook-port` GitHub delivery listener.
+- Fleet-dependent tests skip cleanly when the private test source is not
+  staged, so `npm test` passes on a public checkout; dashboard tests skip
+  when the external Capsize UI bundle is not built.
+- Fixed `new_task` + `attempt_completion` in the same turn silently
+  completing without delegating (the child now runs; the bundled
+  completion is refused), and `tool-exec` disposing the executor before
+  the tool settles (orphaning backgrounded commands).
+
+## Verification
+
+- `npx tsc --noEmit` clean; full `npm test` green (338 files, including
+  the new skip paths); e2e phase 1 green (9/9).
+- E2E phase-4 deploy sections green (standalone run, forwarded args,
+  path-escape and missing-script refusals, orchestrate wiring). The
+  round-based sections remain blocked by the pre-existing Tier 3 review
+  gate incompatibility with dependency-free fixtures (filed as #200).
+
 # headlesscode v1.9.2
 
 - Selective tests use an installed `tsx` runner without a registry download.
