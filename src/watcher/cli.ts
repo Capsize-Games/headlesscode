@@ -35,7 +35,20 @@ import * as path from "node:path"
 import { Logger } from "../engine/logger.js"
 import { isMuseModelIdentifier, museUnsupportedSettingsReason, type AgentExecutor } from "../agent-executor.js"
 import { watchIssues, type SweepResult } from "./watch.js"
+import {
+	WEBHOOK_SECRET_ENV,
+	createWatcherWebhookTrigger,
+	startWebhookServer,
+	type WebhookServer,
+} from "./webhook.js"
 import { openshellPreflight } from "../cloud/openshell-preflight.js"
+import { dockerPreflight } from "../cloud/docker-provider.js"
+import {
+	containedProviderError,
+	hasExplicitProviderFlag,
+	resolveExecutionProviderName,
+	type ExecutionProvider,
+} from "../cloud/provider.js"
 import { resolveContainedRuntimeProfile, resolveSecurityProfile, serializeResolvedContainedProfile, type SecurityProfileName } from "../security/profile.js"
 import { validateContainedSupervisorRoots } from "../security/supervisor.js"
 
@@ -80,7 +93,7 @@ Options:
   --executor <builtin|muse>  Default worker implementation; issue labels may
                          select per-job with executor:builtin or executor:muse
   --muse-model <id>      Native Muse Meta model id (requires --executor muse)
-  --execution-provider <local|openshell> Worker runtime (default: local)
+  --execution-provider <local|openshell|docker> Worker runtime (default: local)
   --security-profile <local|contained>  Trust boundary (default local: runs with host authority;
                                        contained: OpenShell only, fails closed)
   --qa                   Pass-through: record that a QA round should follow
@@ -93,10 +106,17 @@ Options:
                          nothing, write no state (still needs a GH token)
   --retry-failed         Retry previously-failed spawns on the next sweep
                          (default: failed entries are NOT auto-retried)
+  --webhook-port <n>     Opt-in webhook listener (POST /hooks/github);
+                         HMAC via $HEADLESSCODE_WEBHOOK_SECRET; fast path
+                         alongside the unchanged poll loop (needs continuous
+                         mode, not --run-once/--dry-run)
+  --webhook-host <addr>  Webhook bind address (default: 127.0.0.1)
   --help                 Show this help and exit
 
 Environment:
   GH_TOKEN               GitHub token (or GITHUB_TOKEN) — required; never logged
+  HEADLESSCODE_WEBHOOK_SECRET  Shared HMAC secret for the webhook listener
+                               (required with --webhook-port; never logged)
   GITHUB_API_BASE_URL    API base URL override (tests/mocks)
   HEADLESSCODE_SPAWN_SCRIPT  Override the spawner script path (e2e stubbing)
   HEADLESSCODE_MAX_CONCURRENT_SESSIONS  Session cap (default 3; per-machine in pool mode)
@@ -122,7 +142,7 @@ export interface WatchCliOptions {
 	claimLeaseMs?: number
 	stateFile?: string
 	mode: string
-	executionProvider: "local" | "openshell"
+	executionProvider: ExecutionProvider
 	executor?: AgentExecutor
 	museModel?: string
 	securityProfile?: SecurityProfileName
@@ -131,6 +151,10 @@ export interface WatchCliOptions {
 	memoryDir?: string
 	dryRun: boolean
 	retryFailed: boolean
+	/** Opt-in webhook listener port (undefined = polling only, the default). */
+	webhookPort?: number
+	/** Bind address for the webhook listener (default: 127.0.0.1). */
+	webhookHost?: string
 	help: boolean
 }
 
@@ -147,7 +171,9 @@ export function parseWatchArgs(argv: string[]): { options: WatchCliOptions; erro
 		...(process.env.HEADLESSCODE_RUNNER_ASSIGNEE ? { runnerAssignee: process.env.HEADLESSCODE_RUNNER_ASSIGNEE } : {}),
 		...(process.env.HEADLESSCODE_CLAIM_LEASE_MS ? { claimLeaseMs: Number(process.env.HEADLESSCODE_CLAIM_LEASE_MS) } : {}),
 		mode: "code",
-		executionProvider: process.env.HEADLESSCODE_EXECUTION_PROVIDER === "openshell" ? "openshell" : "local",
+		executionProvider: resolveExecutionProviderName(
+			process.env.HEADLESSCODE_EXECUTION_PROVIDER,
+		),
 		qa: false,
 		deploy: false,
 		dryRun: false,
@@ -202,7 +228,12 @@ export function parseWatchArgs(argv: string[]): { options: WatchCliOptions; erro
 			}
 			case "--execution-provider": {
 				const v = next()
-				if (v !== "local" && v !== "openshell") return { options, error: "--execution-provider must be local or openshell" }
+				if (v !== "local" && v !== "openshell" && v !== "docker") {
+					return {
+						options,
+						error: "--execution-provider must be local, openshell, or docker",
+					}
+				}
 				options.executionProvider = v
 				break
 			}
@@ -316,6 +347,23 @@ export function parseWatchArgs(argv: string[]): { options: WatchCliOptions; erro
 			case "--retry-failed":
 				options.retryFailed = true
 				break
+			case "--webhook-port": {
+				const v = next()
+				const n = v === undefined ? Number.NaN : Number(v)
+				if (!Number.isInteger(n) || n <= 0 || n > 65535) {
+					return { options, error: "--webhook-port requires a TCP port in 1..65535" }
+				}
+				options.webhookPort = n
+				break
+			}
+			case "--webhook-host": {
+				const v = next()
+				if (v === undefined || v.trim() === "") {
+					return { options, error: "Missing value for --webhook-host" }
+				}
+				options.webhookHost = v
+				break
+			}
 			case "--help":
 			case "-h":
 				options.help = true
@@ -333,8 +381,26 @@ export function parseWatchArgs(argv: string[]): { options: WatchCliOptions; erro
 	if (options.claimLeaseMs !== undefined && (!Number.isInteger(options.claimLeaseMs) || options.claimLeaseMs < 30_000 || options.claimLeaseMs > 900_000)) return { options, error: "HEADLESSCODE_CLAIM_LEASE_MS must be an integer in 30000..900000" }
 	if (!!options.runnerId !== !!options.runnerAssignee) return { options, error: "--runner-id and --runner-assignee must be set together" }
 	if (options.runnerId && options.runOnce && !options.dryRun) return { options, error: "claim-based runner pool requires continuous mode; --run-once cannot maintain leases" }
+	if (options.webhookPort !== undefined && options.dryRun) {
+		return {
+			options,
+			error: "--webhook-port cannot be combined with --dry-run",
+		}
+	}
+	if (options.webhookPort !== undefined && options.runOnce) {
+		return {
+			options,
+			error: "--webhook-port requires continuous mode (no --run-once)",
+		}
+	}
 	if (options.securityProfile === "contained") {
-		if (options.executionProvider === "local" && argv.some((arg) => arg === "--execution-provider" || arg.startsWith("--execution-provider="))) return { options, error: "contained security profile cannot use the local execution provider" }
+		const explicitProvider = hasExplicitProviderFlag(argv)
+		if (options.executionProvider !== "openshell" && explicitProvider) {
+			return {
+				options,
+				error: containedProviderError(options.executionProvider),
+			}
+		}
 		options.executionProvider = "openshell"
 	}
 	if (options.museModel && options.executor !== "muse") {
@@ -434,6 +500,14 @@ export async function watchMain(argv: string[]): Promise<number> {
 			process.stderr.write(`headlesscode watch: OpenShell preflight failed: ${issue}\n`)
 			return 2
 		}
+	} else if (!options.dryRun && options.executionProvider === "docker") {
+		const issue = dockerPreflight()
+		if (issue) {
+			process.stderr.write(
+				`headlesscode watch: Docker preflight failed: ${issue}\n`,
+			)
+			return 2
+		}
 	}
 
 	const ghRepo = options.ghRepo ?? path.basename(repoRoot)
@@ -448,10 +522,53 @@ export async function watchMain(argv: string[]): Promise<number> {
 
 	let result
 	let lockPath: string | undefined
+	let webhook: WebhookServer | undefined
 	try {
 		if (options.runnerId) {
 			const stateHome = path.resolve(process.env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local", "state"))
 			lockPath = await acquireRunnerPoolLock(stateHome, options.runnerId)
+		}
+		if (options.webhookPort !== undefined) {
+			const secret = process.env[WEBHOOK_SECRET_ENV]
+			if (!secret) {
+				process.stderr.write(
+					"headlesscode watch: set HEADLESSCODE_WEBHOOK_SECRET for --webhook-port\n",
+				)
+				return 2
+			}
+			webhook = await startWebhookServer({
+				port: options.webhookPort,
+				...(options.webhookHost ? { host: options.webhookHost } : {}),
+				secret,
+				targetLabel: options.label,
+				trigger: createWatcherWebhookTrigger({
+					owner: options.owner,
+					repo: ghRepo,
+					targetLabel: options.label,
+					token,
+					ghBaseUrl: process.env.GITHUB_API_BASE_URL,
+					stateFile: options.stateFile,
+					repoRoot,
+					maxPerSweep: options.maxPerSweep,
+					maxConcurrentSessions: options.maxConcurrentSessions,
+					runnerId: options.runnerId,
+					runnerAssignee: options.runnerAssignee,
+					claimLeaseMs: options.claimLeaseMs,
+					mode: options.mode,
+					executionProvider: options.executionProvider,
+					executor: options.executor,
+					museModel: options.museModel,
+					memoryDir: options.memoryDir,
+					qa: options.qa,
+					deploy: options.deploy,
+					logger,
+				}),
+				logger,
+			})
+			process.stdout.write(
+				`[watch] webhook listening for "${options.label}" labeled events: ` +
+					`POST ${webhook.host}:${webhook.port}/hooks/github\n`,
+			)
 		}
 		result = await watchIssues({
 			owner: options.owner,
@@ -486,6 +603,7 @@ export async function watchMain(argv: string[]): Promise<number> {
 	} finally {
 		process.off("SIGINT", onSignal)
 		process.off("SIGTERM", onSignal)
+		if (webhook) await webhook.close().catch(() => undefined)
 		if (lockPath) await fs.rm(lockPath, { force: true })
 	}
 

@@ -16,7 +16,9 @@
  *   POST /api/session/:id/resume  remove `.harness.pause-requested` (worker resumes)
  *   GET  /api/settings/mode-models?repo=<path>   current mode-models.json content ({} if absent)
  *   POST /api/settings/mode-models?repo=<path>   validate + write mode-models.json (creates .headlesscode/)
- *   POST /api/session/start       launch a detached top-level session (see src/dashboard/session-launch.ts)
+ *   POST /api/session/start       launch a detached top-level session (see src/dashboard/session-launch.ts;
+ *                                 optional idempotencyKey replays same-payload starts, 409s on key reuse with a
+ *                                 different payload; concurrent starts serialize on .headlesscode/session.lock)
  *   POST /api/tool/execute        run ONE executor tool synchronously against a workspace
  *                                 (see src/dashboard/tool-exec.ts; used by UwUChat's code-mode
  *                                 agent tools — inherits all executor guardrails)
@@ -95,7 +97,19 @@ import { computeSelfImprovementMetrics, type SelfImprovementMetrics } from "./se
 import { diffCheckpoints, listCheckpoints, renderUnifiedDiff, restoreCheckpoint } from "./checkpoints.js"
 import { codemapMissingError, readCodemapHtml, readCodemapJson } from "./codemap.js"
 import { renderPage } from "./page.js"
-import { answerSessionDecision, ensureWorktree, injectSessionMessage, launchSession, validateSessionStartBody } from "./session-launch.js"
+import {
+	acquireSessionLock,
+	answerSessionDecision,
+	DEFAULT_LAUNCH_MODE,
+	ensureWorktree,
+	injectSessionMessage,
+	launchSession,
+	recordIdempotentStart,
+	releaseSessionLock,
+	replayIdempotentStart,
+	sessionLockDisabled,
+	validateSessionStartBody,
+} from "./session-launch.js"
 import { loadCustomModes } from "../engine/prompt.js"
 import {
 	loadModeModelsFile,
@@ -333,10 +347,12 @@ async function handleRequest(
 
 	// Resolve (creating if needed) the disposable worktree a registered
 	// project's sessions should run against: POST /api/projects/ensure-worktree
-	// {repo: <source repo path>} -> {workspace: <worktree path>}. Called once
-	// at project-registration time (see the host project's headlesscode service),
-	// not per-launch — the caller stores the returned path and reuses it for
-	// every session/poll/pause/resume/message operation on that project.
+	// {repo: <source repo path>, sessionId?: <id>} -> {workspace: <path>}.
+	// Called once at project-registration time (see the host project's
+	// headlesscode service), not per-launch — the caller stores the returned
+	// path and reuses it for every session/poll/pause/resume/message
+	// operation on that project. An optional sessionId scopes the worktree
+	// (and branch) to one session alongside the shared default (issue #188).
 	if (url.pathname === "/api/projects/ensure-worktree" && req.method !== "POST") {
 		res.writeHead(405, { "content-type": "text/plain" }).end("Method Not Allowed")
 		return
@@ -366,7 +382,18 @@ async function handleRequest(
 					.end(JSON.stringify({ error: "missing 'repo'" }))
 				return
 			}
-			const workspace = ensureWorktree(options.worktreeRoot, repo)
+			// Optional per-session isolation (issue #188): a sessionId scopes
+			// the worktree (and its branch) to that session alongside the
+			// shared default. Absent/invalid = 400; omitted = shared default.
+			const sessionId = (body as { sessionId?: unknown }).sessionId
+			if (sessionId !== undefined && (typeof sessionId !== "string" || sessionId.trim() === "")) {
+				res
+					.writeHead(400, { "content-type": "application/json; charset=utf-8" })
+					.end(JSON.stringify({ error: "'sessionId' must be a non-empty string" }))
+				return
+			}
+			const scope = typeof sessionId === "string" ? sessionId.trim() || undefined : undefined
+			const workspace = ensureWorktree(options.worktreeRoot, repo, scope)
 			res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify({ workspace }))
 		} catch (error) {
 			res
@@ -381,7 +408,11 @@ async function handleRequest(
 	// background process (see src/dashboard/session-launch.ts) and returns the
 	// new session's id immediately, so the browser can open its live event view
 	// before the first event exists. repo defaults to the dashboard's --repo;
-	// mode defaults to multi-agent-orchestrator-headless.
+	// mode defaults to multi-agent-orchestrator-headless. An optional
+	// `idempotencyKey` replays the stored launch for the same key + payload
+	// without spawning (409 on same key + different payload); the
+	// spawn/record critical section holds .headlesscode/session.lock unless
+	// HEADLESSCODE_DASHBOARD_NO_SESSION_LOCK is set.
 	if (url.pathname === "/api/session/start" && req.method !== "POST") {
 		res.writeHead(405, { "content-type": "text/plain" }).end("Method Not Allowed")
 		return
@@ -405,7 +436,7 @@ async function handleRequest(
 					.end(JSON.stringify({ error: validationError }))
 				return
 			}
-			const start = body as { task: string; repo?: string; mode?: string }
+			const start = body as { task: string; repo?: string; mode?: string; idempotencyKey?: string }
 			const repo = start.repo?.trim() || options.repo
 			if (!repo) {
 				res
@@ -417,14 +448,105 @@ async function handleRequest(
 					)
 				return
 			}
-			const launched = await launchSession({
-				workspace: repo,
-				task: start.task,
-				mode: start.mode,
-				cli: options.cli,
-				repoRoot: options.repoRoot,
-			})
-			res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify(launched))
+			// Idempotent start (issue #191): same key + same payload replays
+			// the stored launch WITHOUT spawning; same key + different
+			// payload is a 409 (the key was reused for different work).
+			// Absent key = today's behavior (always spawn).
+			const idempotencyKey = start.idempotencyKey?.trim() || undefined
+			const payloadMode = start.mode?.trim() || DEFAULT_LAUNCH_MODE
+			if (idempotencyKey) {
+				const replay = replayIdempotentStart(repo, idempotencyKey, start.task, payloadMode)
+				if (replay.conflict) {
+					res
+						.writeHead(409, { "content-type": "application/json; charset=utf-8" })
+						.end(
+							JSON.stringify({
+								error: `idempotencyKey '${idempotencyKey}' was already used with a different task/mode/repo — use a fresh key`,
+							}),
+						)
+					return
+				}
+				if (replay.entry) {
+					res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(
+						JSON.stringify({
+							sessionId: replay.entry.sessionId,
+							pid: replay.entry.pid,
+							workspace: replay.entry.workspace,
+							mode: replay.entry.mode,
+						}),
+					)
+					return
+				}
+			}
+			// Cooperative start lock (issue #189): serialize the critical
+			// section (idempotency re-check + spawn + record) against
+			// concurrent starts on this workspace. Skipped for read-only
+			// deployments via HEADLESSCODE_DASHBOARD_NO_SESSION_LOCK.
+			const useLock = !sessionLockDisabled()
+			if (useLock) {
+				const lock = acquireSessionLock(repo)
+				if (!lock.acquired) {
+					res
+						.writeHead(409, { "content-type": "application/json; charset=utf-8" })
+						.end(
+							JSON.stringify({
+								error: `workspace is busy — another session start (pid ${lock.holderPid}) is in progress, retry shortly`,
+							}),
+						)
+					return
+				}
+			}
+			try {
+				// Re-check under the lock: a concurrent request may have
+				// recorded this key while we were acquiring.
+				if (idempotencyKey) {
+					const replay = replayIdempotentStart(repo, idempotencyKey, start.task, payloadMode)
+					if (replay.conflict) {
+						res
+							.writeHead(409, { "content-type": "application/json; charset=utf-8" })
+							.end(
+								JSON.stringify({
+									error: `idempotencyKey '${idempotencyKey}' was already used with a different task/mode/repo — use a fresh key`,
+								}),
+							)
+						return
+					}
+					if (replay.entry) {
+						res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(
+							JSON.stringify({
+								sessionId: replay.entry.sessionId,
+								pid: replay.entry.pid,
+								workspace: replay.entry.workspace,
+								mode: replay.entry.mode,
+							}),
+						)
+						return
+					}
+				}
+				const launched = await launchSession({
+					workspace: repo,
+					task: start.task,
+					mode: start.mode,
+					cli: options.cli,
+					repoRoot: options.repoRoot,
+				})
+				if (idempotencyKey) {
+					recordIdempotentStart(repo, {
+						key: idempotencyKey,
+						task: start.task,
+						mode: launched.mode,
+						repo,
+						sessionId: launched.sessionId,
+						pid: launched.pid,
+						workspace: launched.workspace,
+					})
+				}
+				res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify(launched))
+			} finally {
+				if (useLock) {
+					releaseSessionLock(repo)
+				}
+			}
 		} catch (error) {
 			res
 				.writeHead(500, { "content-type": "application/json; charset=utf-8" })

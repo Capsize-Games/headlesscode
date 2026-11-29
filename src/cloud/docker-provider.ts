@@ -290,6 +290,50 @@ export class DockerSessionProvider implements CloudProvider {
 	}
 }
 
+// ─── Fail-fast daemon preflight (issue #194) ─────────────────────────────────
+//
+// `orchestrate` / `watch` call this BEFORE any worktree is created when
+// `--execution-provider docker` is selected: a dead/unreachable daemon must
+// abort the round with a clear message, not fail N spawns deep into it.
+// Mirrors `openshellPreflight` (src/cloud/openshell-preflight.ts): returns an
+// error string, or undefined when the daemon answers.
+
+/**
+ * Probe the local Docker daemon (`docker info`). Injectable `run` seam is
+ * the same shape as `DockerSessionProviderOptions.run` so tests drive it
+ * without a daemon; the default shells out to the real `docker` binary.
+ */
+export function dockerPreflight(
+	options: { run?: (command: string) => CommandResult } = {},
+): string | undefined {
+	const run =
+		options.run ??
+		((command: string) => {
+			const res = spawnSync("sh", ["-c", command], {
+				encoding: "utf-8",
+				timeout: 15_000,
+				maxBuffer: 1 * 1024 * 1024,
+			})
+			const output = `${res.stdout ?? ""}${res.stderr ?? ""}`.trim()
+			return { exitCode: res.status ?? 1, output }
+		})
+	let result: CommandResult
+	try {
+		result = run("docker info")
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error)
+		return `Docker daemon is unreachable (docker info failed: ${reason})`
+	}
+	if (result.exitCode !== 0) {
+		const detail = result.output.trim().slice(0, 500)
+		if (!detail) {
+			return "Docker daemon is unreachable (docker info exited non-zero)"
+		}
+		return `Docker daemon is unreachable: ${detail}`
+	}
+	return undefined
+}
+
 // ─── Small helpers ───────────────────────────────────────────────────────────
 
 /** Host uid:gid as "uid:gid" for --user (see the spawn comment: the workspace mount must stay writable by the harness). */

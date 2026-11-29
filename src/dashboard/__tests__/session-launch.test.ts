@@ -25,9 +25,25 @@ import { setTimeout as sleep } from "node:timers/promises"
 
 import { startDashboardServer } from "../server.js"
 import type { Server } from "node:http"
+import { execFileSync } from "node:child_process"
 import { createHeadlessExecutor } from "../../tools/executor.js"
 import { eventsFilePath } from "../../engine/events.js"
-import { DECISION_MARKERS, validateSessionStartBody } from "../session-launch.js"
+import {
+	acquireSessionLock,
+	DECISION_MARKERS,
+	DEFAULT_LAUNCH_MODE,
+	ensureWorktree,
+	findIdempotentStart,
+	IDEMPOTENCY_MAX_ENTRIES,
+	readIdempotencyMap,
+	recordIdempotentStart,
+	releaseSessionLock,
+	replayIdempotentStart,
+	sessionLockDisabled,
+	sessionLockPath,
+	SESSION_LOCK_DISABLE_ENV,
+	validateSessionStartBody,
+} from "../session-launch.js"
 import { runMain } from "../../test-runner.js"
 
 async function tmpRepo(prefix = "hc-launch-"): Promise<string> {
@@ -83,6 +99,13 @@ async function testValidateBodyRejectsMalformed(): Promise<void> {
 	// Valid bodies pass.
 	assert.equal(validateSessionStartBody({ task: "do the thing" }), undefined)
 	assert.equal(validateSessionStartBody({ task: "x", repo: "/tmp/r", mode: "code" }), undefined)
+	assert.equal(validateSessionStartBody({ task: "x", idempotencyKey: "key-1" }), undefined)
+	// idempotencyKey is optional but must be a non-empty string when present.
+	assert.match(validateSessionStartBody({ task: "x", idempotencyKey: "" }) ?? "", /'idempotencyKey' must be a non-empty string/i)
+	assert.match(
+		validateSessionStartBody({ task: "x", idempotencyKey: 42 }) ?? "",
+		/'idempotencyKey' must be a non-empty string/i,
+	)
 }
 
 // ─── POST /api/session/start (detached + validation) ───────────────────────
@@ -419,6 +442,354 @@ async function testTokenGatesControlPlanePosts(): Promise<void> {
 	}
 }
 
+// ─── Idempotent start: bounded disk map (issue #191, pure) ─────────────────
+
+async function testIdempotencyMapRoundTripAndReplay(): Promise<void> {
+	const repo = await tmpRepo("hc-idem-")
+	try {
+		assert.equal(findIdempotentStart(repo, "k"), undefined, "empty map reads as no entry")
+		recordIdempotentStart(repo, {
+			key: "k",
+			task: "do the thing",
+			mode: DEFAULT_LAUNCH_MODE,
+			repo,
+			sessionId: "s-1",
+			pid: 1234,
+			workspace: repo,
+		})
+		const found = findIdempotentStart(repo, "k")
+		assert.equal(found?.sessionId, "s-1")
+		// Same key + same payload replays; different task/mode/repo conflicts.
+		const same = replayIdempotentStart(repo, "k", "do the thing", DEFAULT_LAUNCH_MODE)
+		assert.equal(same.conflict, false)
+		assert.equal(same.entry?.sessionId, "s-1")
+		assert.equal(replayIdempotentStart(repo, "k", "other task", DEFAULT_LAUNCH_MODE).conflict, true)
+		assert.equal(replayIdempotentStart(repo, "k", "do the thing", "code").conflict, true)
+		assert.equal(replayIdempotentStart(repo, "missing", "do the thing", DEFAULT_LAUNCH_MODE).conflict, false)
+		// Re-recording the same key replaces the receipt (latest wins).
+		recordIdempotentStart(repo, {
+			key: "k",
+			task: "do the thing",
+			mode: DEFAULT_LAUNCH_MODE,
+			repo,
+			sessionId: "s-2",
+			pid: 1235,
+			workspace: repo,
+		})
+		assert.equal(findIdempotentStart(repo, "k")?.sessionId, "s-2")
+		assert.equal(readIdempotencyMap(repo).length, 1, "re-record must not duplicate the key")
+	} finally {
+		await fs.rm(repo, { recursive: true, force: true })
+	}
+}
+
+async function testIdempotencyMapIsBoundedAndTolerant(): Promise<void> {
+	const repo = await tmpRepo("hc-idem-bound-")
+	try {
+		for (let i = 0; i < IDEMPOTENCY_MAX_ENTRIES + 5; i++) {
+			recordIdempotentStart(repo, {
+				key: `k-${i}`,
+				task: `task ${i}`,
+				mode: DEFAULT_LAUNCH_MODE,
+				repo,
+				sessionId: `s-${i}`,
+				pid: i,
+				workspace: repo,
+			})
+		}
+		const entries = readIdempotencyMap(repo)
+		assert.equal(entries.length, IDEMPOTENCY_MAX_ENTRIES, "map must be capped")
+		assert.equal(findIdempotentStart(repo, "k-0"), undefined, "oldest entries evict first")
+		assert.ok(findIdempotentStart(repo, `k-${IDEMPOTENCY_MAX_ENTRIES + 4}`), "newest entry survives")
+		// A corrupt file reads as empty and gets rewritten on next record.
+		await fs.writeFile(
+			path.join(repo, ".headlesscode", "session-start-idempotency.json"),
+			"{ not json",
+			"utf-8",
+		)
+		assert.deepEqual(readIdempotencyMap(repo), [])
+		recordIdempotentStart(repo, {
+			key: "after-corrupt",
+			task: "t",
+			mode: DEFAULT_LAUNCH_MODE,
+			repo,
+			sessionId: "s",
+			pid: 1,
+			workspace: repo,
+		})
+		assert.equal(findIdempotentStart(repo, "after-corrupt")?.sessionId, "s")
+	} finally {
+		await fs.rm(repo, { recursive: true, force: true })
+	}
+}
+
+// ─── Cooperative session lock (issue #189, pure) ────────────────────────────
+
+async function testSessionLockAcquireRelease(): Promise<void> {
+	const ws = await tmpRepo("hc-lock-")
+	try {
+		assert.equal(acquireSessionLock(ws).acquired, true, "first acquire wins")
+		const second = acquireSessionLock(ws)
+		assert.equal(second.acquired, false, "lock is held while acquired")
+		assert.equal(second.holderPid, process.pid)
+		assert.equal(releaseSessionLock(ws), true, "owner releases")
+		assert.equal(releaseSessionLock(ws), false, "double release reports false")
+		assert.equal(acquireSessionLock(ws, "s-1").acquired, true, "re-acquire after release")
+		assert.equal(releaseSessionLock(ws), true)
+	} finally {
+		await fs.rm(ws, { recursive: true, force: true })
+	}
+}
+
+async function testSessionLockStaleReclaimAndForeignHold(): Promise<void> {
+	const ws = await tmpRepo("hc-lock-stale-")
+	try {
+		// A lock naming a dead pid is stale and gets reclaimed.
+		await fs.mkdir(path.dirname(sessionLockPath(ws)), { recursive: true })
+		await fs.writeFile(
+			sessionLockPath(ws),
+			JSON.stringify({ pid: 999999999, startedAt: "2020-01-01T00:00:00.000Z" }) + "\n",
+			"utf-8",
+		)
+		const reclaimed = acquireSessionLock(ws)
+		assert.equal(reclaimed.acquired, true, "stale lock must be reclaimed")
+		assert.equal(releaseSessionLock(ws), true)
+		// Garbage content is equally reclaimable (not a lock we can honor).
+		await fs.writeFile(sessionLockPath(ws), "not json at all", "utf-8")
+		assert.equal(acquireSessionLock(ws).acquired, true, "unparseable lock must be reclaimed")
+		assert.equal(releaseSessionLock(ws), true)
+		// Releasing a lock this process does not hold is a no-op.
+		await fs.writeFile(
+			sessionLockPath(ws),
+			JSON.stringify({ pid: 999999999, startedAt: "2020-01-01T00:00:00.000Z" }) + "\n",
+			"utf-8",
+		)
+		assert.equal(releaseSessionLock(ws), false, "must not remove another holder's lock")
+		assert.ok((await fs.stat(sessionLockPath(ws))).isFile(), "foreign lock file must survive")
+	} finally {
+		await fs.rm(ws, { recursive: true, force: true })
+	}
+}
+
+async function testSessionLockOptOut(): Promise<void> {
+	const prev = process.env[SESSION_LOCK_DISABLE_ENV]
+	try {
+		delete process.env[SESSION_LOCK_DISABLE_ENV]
+		assert.equal(sessionLockDisabled(), false, "lock is on by default")
+		process.env[SESSION_LOCK_DISABLE_ENV] = "1"
+		assert.equal(sessionLockDisabled(), true, "any value opts out")
+	} finally {
+		if (prev === undefined) {
+			delete process.env[SESSION_LOCK_DISABLE_ENV]
+		} else {
+			process.env[SESSION_LOCK_DISABLE_ENV] = prev
+		}
+	}
+}
+
+// ─── POST /api/session/start idempotency over HTTP (issue #191) ─────────────
+
+async function testStartIdempotencyReplaysWithoutSpawn(): Promise<void> {
+	const repo = await tmpRepo()
+	const fake = await makeFakeCli()
+	const spawned: number[] = []
+	try {
+		const server = await startDashboardServer({ port: 0, repo, cli: `node ${fake.script}`, repoRoot: fake.dir })
+		const addr = server.address()
+		const port = typeof addr === "object" && addr ? addr.port : 0
+		const base = `http://127.0.0.1:${port}`
+		try {
+			const first = await postJson(base, "/api/session/start", { task: "idem work", idempotencyKey: "k-1" })
+			assert.equal(first.status, 200)
+			const launched = first.body as { sessionId: string; pid: number }
+			spawned.push(launched.pid)
+			await sleep(300)
+			await fs.access(fake.marker)
+			// Same key + same payload replays the SAME launch without spawning.
+			await fs.rm(fake.marker, { force: true })
+			const replay = await postJson(base, "/api/session/start", { task: "idem work", idempotencyKey: "k-1" })
+			assert.equal(replay.status, 200)
+			assert.equal((replay.body as { sessionId: string }).sessionId, launched.sessionId)
+			await sleep(300)
+			let markerGone = false
+			try {
+				await fs.access(fake.marker)
+			} catch {
+				markerGone = true
+			}
+			assert.ok(markerGone, "replay must not spawn a second process")
+			// Same key + different payload is a 409.
+			const conflict = await postJson(base, "/api/session/start", {
+				task: "different work",
+				idempotencyKey: "k-1",
+			})
+			assert.equal(conflict.status, 409)
+			assert.match(String((conflict.body as { error?: string }).error ?? ""), /idempotencyKey/i)
+			// Absent key = today: a fresh spawn with a fresh session id.
+			const fresh = await postJson(base, "/api/session/start", { task: "idem work" })
+			assert.equal(fresh.status, 200)
+			assert.notEqual((fresh.body as { sessionId: string }).sessionId, launched.sessionId)
+			spawned.push((fresh.body as { pid: number }).pid)
+		} finally {
+			server.close()
+		}
+	} finally {
+		for (const pid of spawned) {
+			try {
+				process.kill(pid, "SIGKILL")
+			} catch {
+				// already gone
+			}
+		}
+		await fs.rm(fake.dir, { recursive: true, force: true })
+		await fs.rm(repo, { recursive: true, force: true })
+	}
+}
+
+// ─── POST /api/session/start lock contention over HTTP (issue #189) ────────
+
+async function testStartRefusesWhileLockHeld(): Promise<void> {
+	const repo = await tmpRepo()
+	const fake = await makeFakeCli()
+	let spawnedPid = 0
+	try {
+		const server = await startDashboardServer({ port: 0, repo, cli: `node ${fake.script}`, repoRoot: fake.dir })
+		const addr = server.address()
+		const port = typeof addr === "object" && addr ? addr.port : 0
+		const base = `http://127.0.0.1:${port}`
+		try {
+			// A live holder (this same process's pid) blocks the start.
+			await fs.mkdir(path.dirname(sessionLockPath(repo)), { recursive: true })
+			await fs.writeFile(
+				sessionLockPath(repo),
+				JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + "\n",
+				"utf-8",
+			)
+			const busy = await postJson(base, "/api/session/start", { task: "x" })
+			assert.equal(busy.status, 409)
+			assert.match(String((busy.body as { error?: string }).error ?? ""), /busy/i)
+			// A stale holder (dead pid) is reclaimed and the start proceeds.
+			await fs.writeFile(
+				sessionLockPath(repo),
+				JSON.stringify({ pid: 999999999, startedAt: "2020-01-01T00:00:00.000Z" }) + "\n",
+				"utf-8",
+			)
+			const ok = await postJson(base, "/api/session/start", { task: "x" })
+			assert.equal(ok.status, 200)
+			spawnedPid = (ok.body as { pid: number }).pid
+			// The critical-section lock is released after the response path.
+			let lockGone = false
+			try {
+				await fs.access(sessionLockPath(repo))
+			} catch {
+				lockGone = true
+			}
+			assert.ok(lockGone, "start lock must be released after launch")
+		} finally {
+			server.close()
+		}
+	} finally {
+		if (spawnedPid) {
+			try {
+				process.kill(spawnedPid, "SIGKILL")
+			} catch {
+				// already gone
+			}
+		}
+		await fs.rm(fake.dir, { recursive: true, force: true })
+		await fs.rm(repo, { recursive: true, force: true })
+	}
+}
+
+async function testStartSkipsLockWhenOptedOut(): Promise<void> {
+	const repo = await tmpRepo()
+	const fake = await makeFakeCli()
+	const prev = process.env[SESSION_LOCK_DISABLE_ENV]
+	let spawnedPid = 0
+	try {
+		process.env[SESSION_LOCK_DISABLE_ENV] = "1"
+		const server = await startDashboardServer({ port: 0, repo, cli: `node ${fake.script}`, repoRoot: fake.dir })
+		const addr = server.address()
+		const port = typeof addr === "object" && addr ? addr.port : 0
+		const base = `http://127.0.0.1:${port}`
+		try {
+			// Even with a live holder on disk, the opt-out skips the lock.
+			await fs.mkdir(path.dirname(sessionLockPath(repo)), { recursive: true })
+			await fs.writeFile(
+				sessionLockPath(repo),
+				JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + "\n",
+				"utf-8",
+			)
+			const ok = await postJson(base, "/api/session/start", { task: "x" })
+			assert.equal(ok.status, 200)
+			spawnedPid = (ok.body as { pid: number }).pid
+		} finally {
+			server.close()
+		}
+	} finally {
+		if (prev === undefined) {
+			delete process.env[SESSION_LOCK_DISABLE_ENV]
+		} else {
+			process.env[SESSION_LOCK_DISABLE_ENV] = prev
+		}
+		if (spawnedPid) {
+			try {
+				process.kill(spawnedPid, "SIGKILL")
+			} catch {
+				// already gone
+			}
+		}
+		await fs.rm(fake.dir, { recursive: true, force: true })
+		await fs.rm(repo, { recursive: true, force: true })
+	}
+}
+
+// ─── ensureWorktree session scoping (issue #188) ────────────────────────────
+
+async function initGitRepo(): Promise<string> {
+	const repo = await tmpRepo("hc-wt-src-")
+	execFileSync("git", ["init"], { cwd: repo, stdio: "ignore" })
+	execFileSync("git", ["-C", repo, "config", "user.email", "test@example.com"])
+	execFileSync("git", ["-C", repo, "config", "user.name", "Test"])
+	await fs.writeFile(path.join(repo, "README.md"), "hello\n", "utf-8")
+	execFileSync("git", ["-C", repo, "add", "."])
+	execFileSync("git", ["-C", repo, "commit", "-m", "init", "--quiet"])
+	return repo
+}
+
+async function testEnsureWorktreeSessionScope(): Promise<void> {
+	const repo = await initGitRepo()
+	const wtRoot = await tmpRepo("hc-wt-root-")
+	const created: string[] = []
+	try {
+		// Omitted sessionId = today's shared default, stable across calls.
+		const shared1 = ensureWorktree(wtRoot, repo)
+		created.push(shared1)
+		const shared2 = ensureWorktree(wtRoot, repo)
+		assert.equal(shared2, shared1, "shared default must be reused")
+		assert.ok((await fs.stat(path.join(shared1, ".git"))).isFile(), "worktree .git must be a gitdir pointer")
+		// A sessionId scopes path + branch alongside the shared default.
+		const scoped = ensureWorktree(wtRoot, repo, "session-abc-123")
+		created.push(scoped)
+		assert.notEqual(scoped, shared1, "scoped worktree must differ from the shared default")
+		assert.ok(scoped.includes("session-abc-123"), `scoped path must carry the session id, got ${scoped}`)
+		assert.ok((await fs.stat(path.join(scoped, ".git"))).isFile())
+		assert.equal(ensureWorktree(wtRoot, repo, "session-abc-123"), scoped, "same session reuses its worktree")
+		// The shared default is untouched by scoped creation.
+		assert.equal(ensureWorktree(wtRoot, repo), shared1)
+	} finally {
+		for (const wt of created) {
+			try {
+				execFileSync("git", ["-C", repo, "worktree", "remove", "--force", wt], { stdio: "ignore" })
+			} catch {
+				// fall through to rm
+			}
+		}
+		await fs.rm(wtRoot, { recursive: true, force: true })
+		await fs.rm(repo, { recursive: true, force: true })
+	}
+}
+
 // ─── Runner ──────────────────────────────────────────────────────────────────
 
 const tests: Array<[string, () => Promise<void>]> = [
@@ -430,6 +801,15 @@ const tests: Array<[string, () => Promise<void>]> = [
 	["session-launch: GET /api/modes returns the merged mode list", testModesEndpointReturnsMergedModes],
 	["session-launch: GET /api/modes requires repo (param or --repo)", testModesEndpointRequiresRepo],
 	["session-launch: optional bearer token gates control-plane POSTs, off by default", testTokenGatesControlPlanePosts],
+	["session-launch: idempotency map round-trips + replays same-payload, conflicts on different (#191)", testIdempotencyMapRoundTripAndReplay],
+	["session-launch: idempotency map is bounded and tolerates corruption (#191)", testIdempotencyMapIsBoundedAndTolerant],
+	["session-launch: session lock acquire/release is exclusive to the holder (#189)", testSessionLockAcquireRelease],
+	["session-launch: session lock reclaims stale/garbage, never removes a foreign hold (#189)", testSessionLockStaleReclaimAndForeignHold],
+	["session-launch: session lock honors the read-only opt-out env (#189)", testSessionLockOptOut],
+	["session-launch: POST /api/session/start replays same key+payload, 409s on conflict (#191)", testStartIdempotencyReplaysWithoutSpawn],
+	["session-launch: POST /api/session/start 409s while the lock is held, reclaims stale (#189)", testStartRefusesWhileLockHeld],
+	["session-launch: POST /api/session/start skips the lock under opt-out (#189)", testStartSkipsLockWhenOptedOut],
+	["session-launch: ensureWorktree scopes per-session worktrees alongside the shared default (#188)", testEnsureWorktreeSessionScope],
 ]
 
 runMain("session-launch", tests)

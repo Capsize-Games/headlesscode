@@ -79,6 +79,13 @@ import {
 } from "./git-sync.js"
 import { resolveModelForMode } from "../config/mode-models.js"
 import { openshellPreflight } from "../cloud/openshell-preflight.js"
+import { dockerPreflight } from "../cloud/docker-provider.js"
+import {
+	containedProviderError,
+	hasExplicitProviderFlag,
+	resolveExecutionProviderName,
+	type ExecutionProvider,
+} from "../cloud/provider.js"
 import { resolveContainedRuntimeProfile, resolveSecurityProfile, serializeResolvedContainedProfile, securityProfileDescription, type ContainedRuntimeProfile, type SecurityProfileName } from "../security/profile.js"
 import { containedControlSocketDirectory, containedControlStateDirectory, containedEvidenceSessionId, loadContainedSupervisorRuntime, validateContainedSupervisorRoots } from "../security/supervisor.js"
 import { runPreflight, runLocalPreflight, runMusePreflight, type PreflightResult, type LocalPreflightResult } from "../llm/preflight.js"
@@ -128,7 +135,7 @@ Options:
   --poll-interval-ms <n> Watcher poll interval (default: 5000)
   --memory-dir <path>    Phase 3 memory dir for workers (passed as HEADLESSCODE_MEMORY_DIR,
                          which run-worker.sh forwards as --memory-dir to each worker CLI)
-  --execution-provider <local|openshell> Worker runtime (default: local)
+  --execution-provider <local|openshell|docker> Worker runtime (default: local)
   --security-profile <local|contained>  Trust boundary (default local: runs with host authority;
                          contained: requires a pinned OpenShell profile and never falls back)
   --max-concurrent-sessions <n>  Phase 6 GLOBAL cap on concurrent sessions across
@@ -216,7 +223,7 @@ Environment:
 interface OrchestrateOptions {
 	repo: string
 	issues: number[]
-	executionProvider: "local" | "openshell"
+	executionProvider: ExecutionProvider
 	securityProfile?: SecurityProfileName
 	issuesJson?: string
 	/**
@@ -326,7 +333,9 @@ export function parseOrchestrateArgs(argv: string[]): { options: OrchestrateOpti
 	const options: OrchestrateOptions = {
 		repo: "",
 		issues: [],
-		executionProvider: process.env.HEADLESSCODE_EXECUTION_PROVIDER === "openshell" ? "openshell" : "local",
+		executionProvider: resolveExecutionProviderName(
+			process.env.HEADLESSCODE_EXECUTION_PROVIDER,
+		),
 		mode: process.env.ORCHESTRATOR_MODE ?? "code",
 		executor: undefined,
 		museModel: undefined,
@@ -377,7 +386,12 @@ export function parseOrchestrateArgs(argv: string[]): { options: OrchestrateOpti
 			}
 			case "--execution-provider": {
 				const v = next()
-				if (v !== "local" && v !== "openshell") return { options, error: "--execution-provider must be local or openshell" }
+				if (v !== "local" && v !== "openshell" && v !== "docker") {
+					return {
+						options,
+						error: "--execution-provider must be local, openshell, or docker",
+					}
+				}
 				options.executionProvider = v
 				break
 			}
@@ -585,7 +599,13 @@ export function parseOrchestrateArgs(argv: string[]): { options: OrchestrateOpti
 		return { options, error: "--muse-model requires --executor muse" }
 	}
 	if (options.securityProfile === "contained") {
-		if (options.executionProvider === "local" && argv.some((arg) => arg === "--execution-provider" || arg.startsWith("--execution-provider="))) return { options, error: "contained security profile cannot use the local execution provider" }
+		const explicitProvider = hasExplicitProviderFlag(argv)
+		if (options.executionProvider !== "openshell" && explicitProvider) {
+			return {
+				options,
+				error: containedProviderError(options.executionProvider),
+			}
+		}
 		options.executionProvider = "openshell"
 	}
 	return { options }
@@ -1151,7 +1171,7 @@ export interface BuildSpawnEnvOptions {
 	mode: string
 	executor?: AgentExecutor
 	museModel?: string
-	executionProvider?: "local" | "openshell"
+	executionProvider?: ExecutionProvider
 	/** An explicit --model flag value, if the caller passed one — always wins (resolveModelForMode rule 1). */
 	explicitModel?: string
 	memoryDir?: string
@@ -2097,6 +2117,14 @@ export async function orchestrateMain(argv: string[]): Promise<number> {
 		const issue = openshellPreflight()
 		if (issue) {
 			process.stderr.write(`headlesscode orchestrate: OpenShell preflight failed: ${issue}\n`)
+			return 2
+		}
+	} else if (!options.dryRun && options.executionProvider === "docker") {
+		const issue = dockerPreflight()
+		if (issue) {
+			process.stderr.write(
+				`headlesscode orchestrate: Docker preflight failed: ${issue}\n`,
+			)
 			return 2
 		}
 	}

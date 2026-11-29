@@ -59,3 +59,14 @@ export type {
 
 export { watchMain, parseWatchArgs } from "./cli.js"
 export type { WatchCliOptions } from "./cli.js"
+
+export {
+	WEBHOOK_ROUTE,
+	WEBHOOK_SECRET_ENV,
+	DEFAULT_WEBHOOK_HOST,
+	verifyWebhookSignature,
+	webhookIssueForLabel,
+	createWatcherWebhookTrigger,
+	startWebhookServer,
+} from "./webhook.js"
+export type { WebhookServer, WebhookServerOptions } from "./webhook.js"

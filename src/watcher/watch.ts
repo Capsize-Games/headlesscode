@@ -41,6 +41,7 @@ import {
 import { Logger } from "../engine/logger.js"
 import { museUnsupportedSettingsReason, parseHeadlessCodeJobBody, resolveAgentExecutorSelection, type AgentExecutor, type AgentExecutorSelection } from "../agent-executor.js"
 import { splitIssues, type SplitIssue, type WorktreeSpec } from "../orchestrator/split.js"
+import type { ExecutionProvider } from "../cloud/provider.js"
 import { loadStateSync } from "../orchestrator/state.js"
 import { writeTaskFiles } from "../orchestrator/task-files.js"
 import { createGhClient, DEFAULT_GH_BASE_URL, type GhClient, type GitHubIssue, type GitHubPullRequestSummary } from "./github.js"
@@ -144,7 +145,7 @@ export interface WatcherConfig {
 	spawn?: (batch: SpawnBatch) => SpawnResult | Promise<SpawnResult>
 	/** Harness mode for workers (forwarded to the spawner as ORCHESTRATOR_MODE). */
 	mode?: string
-	executionProvider?: "local" | "openshell"
+	executionProvider?: ExecutionProvider
 	/** Default worker executor; issue labels can select per-job overrides. */
 	executor?: AgentExecutor
 	museModel?: string
@@ -218,7 +219,13 @@ export async function watchIssues(config: WatcherConfig): Promise<WatchResult> {
 	if (config.runnerId && claimStore && pollIntervalMs > Math.floor(claimStore.leaseDurationMs / 2)) {
 		throw new Error(`watcher runner pool poll interval (${pollIntervalMs}ms) must be at most half the claim lease (${claimStore.leaseDurationMs}ms) so claims can be renewed before expiry`)
 	}
-	const limiter = new ConcurrencyLimiter(maxConcurrentSessions)
+	// The sweep's own availability math (Math.max(0, max - active)) already
+	// treats a zero cap as "no capacity, defer everything", so clamp here:
+	// a zero/negative programmatic cap must degrade to an empty toSpawn
+	// list (durable pending-marking below) rather than crash in the
+	// limiter constructor. The CLIs reject non-positive caps before this
+	// point, so CLI behavior is unchanged; NaN still throws below.
+	const limiter = new ConcurrencyLimiter(Math.max(1, maxConcurrentSessions))
 	const gh = config.gh ?? createGhClient({ token, baseUrl: config.ghBaseUrl })
 	const logger = config.logger ?? new Logger({ level: "info" })
 	const spawn = config.spawn ?? ((batch: SpawnBatch): SpawnResult => defaultSpawn(batch, config))
@@ -305,7 +312,7 @@ interface SweepInput {
 	executor?: AgentExecutor
 	museModel?: string
 	mode: string
-	executionProvider: "local" | "openshell"
+	executionProvider: ExecutionProvider
 	memoryDir?: string
 	/** Phase 6: in-process limiter guarding the sweep spawn loop. */
 	limiter: ConcurrencyLimiter

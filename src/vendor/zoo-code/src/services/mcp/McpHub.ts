@@ -20,9 +20,17 @@ export interface McpToolLike {
 	enabledForPrompt?: boolean
 }
 
+export interface McpResourceLike {
+	uri: string
+	name: string
+	description?: string
+	mimeType?: string
+}
+
 export interface McpServerLike {
 	name: string
 	tools?: McpToolLike[]
+	resources?: McpResourceLike[]
 }
 
 interface StdioServerConfig {
@@ -53,6 +61,7 @@ interface McpConfig {
 const DEFAULT_CONFIG = resolve(homedir(), ".config/capsize-agent/mcp.json")
 const MAX_SERVERS = 12
 const MAX_TOOLS_PER_SERVER = 100
+const MAX_RESOURCES_PER_SERVER = 100
 
 function expandEnvironment(value: string): string {
 	return value.replace(/\$\{([A-Z0-9_]+)\}/g, (_match, key: string) => process.env[key] ?? "")
@@ -129,6 +138,24 @@ export class McpHub {
 			if (result.tools.length > MAX_TOOLS_PER_SERVER) {
 				throw new Error(`Server exposes more than ${MAX_TOOLS_PER_SERVER} tools`)
 			}
+			// Resources are capability-gated: a server that never
+			// advertises the resources capability simply exposes none,
+			// and its tools keep working. A server that DOES advertise
+			// resources but fails to list them is treated like the
+			// tools-listing failure above — the server is unavailable.
+			let resources: McpResourceLike[] = []
+			if (client.getServerCapabilities()?.resources) {
+				const listed = await client.listResources({}, undefined)
+				if (listed.resources.length > MAX_RESOURCES_PER_SERVER) {
+					throw new Error(`Server exposes more than ${MAX_RESOURCES_PER_SERVER} resources`)
+				}
+				resources = listed.resources.map((resource) => ({
+					uri: resource.uri,
+					name: resource.name,
+					description: resource.description,
+					mimeType: resource.mimeType,
+				}))
+			}
 			this.servers.push({
 				name,
 				client,
@@ -138,6 +165,7 @@ export class McpHub {
 					inputSchema: tool.inputSchema,
 				})),
 				toolNames: new Set(result.tools.map((tool) => tool.name)),
+				resources,
 			})
 		} catch (error) {
 			this.errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`)
@@ -199,6 +227,76 @@ export class McpHub {
 			}
 		}
 		throw new Error(`MCP tool is unavailable: ${functionName}`)
+	}
+
+	/**
+	 * Live resource listing for one CONNECTED configured server. The
+	 * server name is the allow-list: an unknown or failed server name
+	 * throws instead of reaching any other server or the network.
+	 */
+	async listResources(serverName: string, signal?: AbortSignal): Promise<McpResourceLike[]> {
+		const server = this.servers.find((candidate) => candidate.name === serverName)
+		if (!server) {
+			throw new Error(`MCP resource server is unavailable: ${serverName}`)
+		}
+		if (this.closed) throw new Error("MCP connection is unavailable")
+		if (signal?.aborted) throw new Error("MCP resource listing aborted")
+		let result
+		try {
+			if (!server.client.getServerCapabilities()?.resources) return []
+			result = await server.client.listResources({}, signal ? { signal } : undefined)
+		} finally {
+			// Same cancellation contract as callTool: let the SDK send
+			// notifications/cancelled while the transport is still open,
+			// then close owned clients to stop a server that ignores
+			// cancellation.
+			if (signal?.aborted) await this.dispose()
+		}
+		if (result.resources.length > MAX_RESOURCES_PER_SERVER) {
+			throw new Error(`Server exposes more than ${MAX_RESOURCES_PER_SERVER} resources`)
+		}
+		return result.resources.map((resource) => ({
+			uri: resource.uri,
+			name: resource.name,
+			description: resource.description,
+			mimeType: resource.mimeType,
+		}))
+	}
+
+	/**
+	 * Read one resource URI THROUGH the named connected server. The URI is
+	 * never fetched directly: only the named configured server resolves it,
+	 * so a URI cannot pull content from any other server or host. Returns
+	 * the contents rendered as text (binary blobs become a short
+	 * descriptor); truncation to the model-facing bound happens in the
+	 * headless resource tools (src/engine/mcp-resources.ts).
+	 */
+	async readResource(serverName: string, uri: string, signal?: AbortSignal): Promise<string> {
+		const server = this.servers.find((candidate) => candidate.name === serverName)
+		if (!server) {
+			throw new Error(`MCP resource server is unavailable: ${serverName}`)
+		}
+		if (this.closed) throw new Error("MCP connection is unavailable")
+		if (signal?.aborted) throw new Error("MCP resource read aborted")
+		let result
+		try {
+			result = await server.client.readResource({ uri }, signal ? { signal } : undefined)
+		} finally {
+			if (signal?.aborted) await this.dispose()
+		}
+		const contents: unknown = result.contents
+		if (!Array.isArray(contents)) return ""
+		return contents.map((entry: unknown) => {
+			if (typeof entry === "object" && entry !== null && "text" in entry && typeof entry.text === "string") {
+				return entry.text
+			}
+			if (typeof entry === "object" && entry !== null && "blob" in entry) {
+				const mime = "mimeType" in entry && typeof entry.mimeType === "string" ? entry.mimeType : "unknown type"
+				const size = typeof entry.blob === "string" ? entry.blob.length : 0
+				return `[binary blob (${mime}, ${size} base64 chars) — content omitted]`
+			}
+			return "[unknown resource content]"
+		}).join("\n")
 	}
 
 	async dispose(): Promise<void> {
