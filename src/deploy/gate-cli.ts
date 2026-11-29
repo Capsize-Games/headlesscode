@@ -67,7 +67,8 @@ function parseArgs(argv: string[]): CliArgs {
 			case "--help":
 			case "-h":
 				console.error(
-					"gate-cli.ts --repo <path> [--batch <name>] [--notes <file>] [--state <file>]",
+					"gate-cli.ts --repo <path> [--batch <name>]",
+					"[--notes <file>] [--state <file>]",
 				)
 				process.exit(0)
 				break

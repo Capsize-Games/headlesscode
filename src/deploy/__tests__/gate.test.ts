@@ -36,21 +36,18 @@ async function testNotesFileTakesPriority(): Promise<void> {
 
 async function testStateFileSummarizesGroups(): Promise<void> {
 	const root = await tmpRepo()
+	const group = { name: "g1", status: "done", issues: [12] }
+	const withVerdicts = {
+		...group, review_verdict: "clean", qa: { verdict: "pass" },
+	}
 	try {
 		const state = path.join(root, "state.json")
-		await fs.writeFile(
-			state,
-			JSON.stringify({
-				batch: "round-1",
-				groups: [
-					{ name: "g1", status: "done", issues: [12], review_verdict: "clean", qa: { verdict: "pass" } },
-				],
-			}),
-			"utf-8",
-		)
+		const body = JSON.stringify({ batch: "round-1", groups: [withVerdicts] })
+		await fs.writeFile(state, body, "utf-8")
 		const out = buildDeploySummary({ repo: root, statePath: state })
 		assert.match(out, /round-1/)
-		assert.match(out, /g1.*status=done.*review=clean.*qa=pass/)
+		assert.match(out, /g1.*status=done/)
+		assert.match(out, /review=clean.*qa=pass/)
 	} finally {
 		await fs.rm(root, { recursive: true, force: true })
 	}
@@ -85,8 +82,14 @@ async function testMalformedStateJsonFallsBackWithoutThrowing(): Promise<void> {
 const tests = [
 	["notes file takes priority", testNotesFileTakesPriority],
 	["state file summarizes groups", testStateFileSummarizesGroups],
-	["missing everything falls back to generic", testMissingEverythingFallsBackToGeneric],
-	["malformed state JSON falls back without throwing", testMalformedStateJsonFallsBackWithoutThrowing],
+	[
+		"missing everything falls back to generic",
+		testMissingEverythingFallsBackToGeneric,
+	],
+	[
+		"malformed state JSON falls back without throwing",
+		testMalformedStateJsonFallsBackWithoutThrowing,
+	],
 ] as const
 
 runMain("deploy summary", tests)
