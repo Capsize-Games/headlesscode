@@ -13,10 +13,12 @@ import { mutateCampaignControlLocked } from "./authority.js"
 import {
 	CAMPAIGN_ADAPTER_FILE,
 	CAMPAIGN_CONTROL_FILE,
+	CAMPAIGN_CONTROL_ROOT,
 	REPOSITORY_CAMPAIGN_REGISTRY_FILE,
 	REPOSITORY_CAMPAIGN_STATE_FILE,
 	REPOSITORY_WORKER_REGISTRY_FILE,
 } from "./paths.js"
+import { emitBudgetChange, emitEnabledChange } from "./plane-events.js"
 import { readCampaignRsiStatus } from "./rsi.js"
 
 type ParsedCommand = {
@@ -89,6 +91,7 @@ async function applyEnabled(
 		await store.updateBudgetProjection(report)
 	}
 	const control = await store.setEnabled(enabled)
+	emitEnabledChange(CAMPAIGN_CONTROL_ROOT, control, enabled)
 	process.stdout.write(`${JSON.stringify(control, null, 2)}\n`)
 	return 0
 }
@@ -115,6 +118,7 @@ async function applyBudget(
 		projection.ambiguousMicros
 	assertBudgetNotBelowCommitted(micros, committed)
 	const control = await store.setBudgetLimit(micros)
+	emitBudgetChange(CAMPAIGN_CONTROL_ROOT, control)
 	process.stdout.write(`${JSON.stringify(control, null, 2)}\n`)
 	return 0
 }
