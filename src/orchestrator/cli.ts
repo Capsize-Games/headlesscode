@@ -3171,8 +3171,12 @@ export async function orchestrateMain(argv: string[]): Promise<number> {
 	* every review is clean (when review is enabled) and every QA verdict is pass
 	* (when --qa was passed). A group that never got a QA record (e.g. review
 	* found issues) blocks the deploy.
+	*
+	* Exported for unit tests: with the human-approval step removed, this
+	* readiness check is the only thing standing between a bad round and an
+	* automatic production deploy, so its fail-closed behavior is pinned here.
 	*/
-function deployGateReady(
+export function deployGateReady(
 	state: OrchestratorState,
 	options: OrchestrateOptions,
 ): { ready: boolean; reason?: string } {

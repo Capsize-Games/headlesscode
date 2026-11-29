@@ -74,7 +74,11 @@ Default behavior is unchanged without `--deploy`: no deploy step at all.
 
 - Unit: `src/deploy/__tests__/gate.test.ts` — `buildDeploySummary`
   (notes file priority, state-file group summary, generic fallback,
-  malformed state JSON falls back without throwing).
+  malformed state JSON falls back without throwing) — plus
+  `src/orchestrator/__tests__/deploy-readiness.test.ts`, which pins the
+  fail-closed readiness check (`deployGateReady`): ready only when every
+  group is done, none failed, reviews clean (when enabled) and QA passed
+  (when enabled).
 - E2E: `scripts/e2e-phase4/run.sh` sections 8-9 — plain invocation runs
   the fake deploy with forwarded args; escaping deploy-script path →
   exit 2; missing script → exit 2; and the full `orchestrate --deploy`
