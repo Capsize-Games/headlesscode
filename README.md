@@ -236,7 +236,7 @@ entry point; run `headlesscode openshell-session --help` for options.
 
 `orchestrate` runs a parallel round from GitHub issue numbers or a JSON file.
 It splits work, creates a worktree per group, starts workers, watches for
-completion, and reviews results. QA and deployment approval are optional.
+completion, and reviews results. QA and automatic deployment are optional.
 
 ```bash
 headlesscode orchestrate --repo /path/to/repo --issue 42 --issue 43 --qa
@@ -254,7 +254,7 @@ GH_TOKEN=... headlesscode watch \
 
 | Command | Important options | Behavior and limits |
 | --- | --- | --- |
-| `headlesscode orchestrate --repo <path>` | Repeat `--issue <n>` or use `--issues-json <file>`; `--execution-provider local|openshell`, `--qa`, `--deploy`, `--no-review`, `--dry-run`, `--max-iterations <n>`, `--max-rework-cycles <n>`, `--max-continuations <n>` | Worktree per group; default review is enabled. OpenShell applies to worker, plan-first, continuation, reviewer, QA, and rework sessions. `--deploy` uses the human-approval gate. |
+| `headlesscode orchestrate --repo <path>` | Repeat `--issue <n>` or use `--issues-json <file>`; `--execution-provider local|openshell`, `--qa`, `--deploy`, `--no-review`, `--dry-run`, `--max-iterations <n>`, `--max-rework-cycles <n>`, `--max-continuations <n>` | Worktree per group; default review is enabled. OpenShell applies to worker, plan-first, continuation, reviewer, QA, and rework sessions. `--deploy` runs the repo's deploy script automatically after QA passes. |
 | `headlesscode orchestrate status --repo <path>` | `--wait`, `--timeout-ms <n>`, `--json` | Reads durable round state; `--wait` blocks until terminal state or timeout. |
 | `headlesscode orchestrate stop --repo <path>` | Repeat `--group <name>` | Stops selected groups' worker process trees. |
 | `headlesscode watch --owner <o> --repo <path> --label <name>` | `--execution-provider local|openshell`, `--run-once`, `--dry-run`, `--max-per-sweep <n>`, `--max-concurrent-sessions <n>`, `--retry-failed` | Label-based intake. `--dry-run` still needs a GitHub token to list issues, but writes no state and starts no workers. |
@@ -267,7 +267,7 @@ Use `--help` on a command for its complete options. Detailed guides:
 [orchestration](./docs/phase2-orchestration.md),
 [issue watcher](./docs/phase5-issue-watcher.md),
 [QA implementation](./src/qa/qa.ts), and
-[deployment gate](./docs/phase4-deploy-gate.md).
+[automatic deploy](./docs/phase4-deploy-gate.md).
 
 ## Project registration and search
 
@@ -383,7 +383,7 @@ must be enforced by the runtime or sandbox.
 | GitHub intake | [`src/watcher/`](./src/watcher/) | Label polling, durable idempotency, pending work, and bounded spawning. |
 | Runtime providers | [`src/cloud/`](./src/cloud/) | Local process, Docker, and OpenShell implementations of the session lifecycle. `orchestrate` and `watch` can select OpenShell for worker sessions. |
 | Memory and budgets | [`src/memory/`](./src/memory/), [`src/budget/`](./src/budget/) | Opt-in project memory, cost/time budgets, and session concurrency accounting. |
-| QA and deploy gate | [`src/qa/`](./src/qa/), [`src/deploy/`](./src/deploy/) | Read-only QA verdicts and explicit human approval before deployment. |
+| QA and deploy | [`src/qa/`](./src/qa/), [`src/deploy/`](./src/deploy/) | Read-only QA verdicts plus automatic deployment after QA passes. |
 | Project map and search | [`src/codemap/`](./src/codemap/), [`src/codesearch/`](./src/codesearch/) | Deterministic module maps and repository search indexes. |
 
 The model only receives tools supported by the selected mode and executable
@@ -402,7 +402,7 @@ shell commands safe by itself.
 | `npm run cli -- --dry-run --workspace .` | Build this repository's system prompt. |
 | `bash scripts/e2e/run.sh` | Phase 1 CLI integration against mock OpenRouter. |
 | `bash scripts/e2e-phase2/run.sh` | Orchestrator spawn/watch/review integration. |
-| `bash scripts/e2e-phase4/run.sh` | QA and deploy-gate integration with fake deploy. |
+| `bash scripts/e2e-phase4/run.sh` | QA and automatic-deploy integration with fake deploy. |
 | `bash scripts/e2e-phase5/run.sh` | Watcher integration against fake GitHub and stubbed spawner. |
 | `bash scripts/e2e-phase6/run.sh` | Budget-abort and concurrency-cap integration. |
 
@@ -421,7 +421,7 @@ for the current clone-and-import boundary and its validation.
 | Runtime engine | Implemented | Agent loop, model client, tool executor, parser, CLI, and tests. |
 | Orchestration | Implemented | Parallel worktrees, issue splitting, status tracking, review, and recovery. See [guide](./docs/phase2-orchestration.md). |
 | Memory | Implemented | Opt-in per-project facts and session summaries with a local store; remote store remains a stub. |
-| QA and deploy approval | Implemented | Read-only QA plus a fail-closed human-approval deploy gate. See [orchestration guide](./docs/phase2-orchestration.md) and [deploy gate](./docs/phase4-deploy-gate.md). |
+| QA and deploy approval | Implemented | Read-only QA plus automatic deployment after QA passes. See [orchestration guide](./docs/phase2-orchestration.md) and [automatic deploy](./docs/phase4-deploy-gate.md). |
 | GitHub watcher | Implemented | Poll-based label intake; webhook server is not implemented. See [guide](./docs/phase5-issue-watcher.md). |
 | Budget and concurrency controls | Implemented | Per-session limits and a cross-process concurrency cap. |
 | Local process provider | Implemented | Existing host-process worker path behind the provider lifecycle interface. |
