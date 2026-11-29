@@ -52,6 +52,7 @@ import { dashboardMain } from "./dashboard/cli.js"
 import { trendMain } from "./dashboard/trend-cli.js"
 import { indexMain } from "./codesearch/cli.js"
 import { codemapMain } from "./codemap/cli.js"
+import { mcpServeMain } from "./mcp-server/cli.js"
 import { initMain } from "./init/cli.js"
 import { provisionMain, pushPrMain } from "./github/cli.js"
 import { decisionProxyMain } from "./decision-proxy/cli.js"
@@ -279,6 +280,11 @@ Subcommands:
               fingerprint-aware (an unchanged repo writes nothing). --watch
               turns it into a long-running poll loop. See
               \`npx tsx src/cli.ts codemap --help\` for full options.
+  headlesscode mcp-serve [--transport stdio|streamable-http] [--port <n>]
+              Serve the native read-only codesearch/codemap/memory tools
+              over MCP so any agent can use them without a HeadlessCode
+              session. HTTP binds loopback only. See
+              \`npx tsx src/cli.ts mcp-serve --help\` for full options.
   headlesscode init --workspace <path> [--skip-index] [--skip-codemap]
               Register a new project in one step: resolves the central data
               dir, detects the stack(s) (drives per-session instruction
@@ -921,6 +927,13 @@ export async function main(argv: string[] = process.argv.slice(2), hooks?: CliRu
 	// pipeline — mechanical, deterministic, cheap to regenerate.
 	if (argv[0] === "codemap") {
 		return codemapMain(argv.slice(1))
+	}
+
+	// MCP server mode: `headlesscode mcp-serve ...` — expose the native
+	// read-only codesearch/codemap/memory tools to every agent over MCP
+	// (stdio or loopback streamable-http; see src/mcp-server/).
+	if (argv[0] === "mcp-serve") {
+		return mcpServeMain(argv.slice(1))
 	}
 
 	// One-command project registration subcommand: `headlesscode init ...` —
