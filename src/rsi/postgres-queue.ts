@@ -137,6 +137,8 @@ export interface FleetJobPayload {
 	maxIterations: number
 	timeoutMs: number
 	protectedPaths: string[]
+	allowHarnessEdits?: boolean
+	allowTestEdits?: boolean
 	allowedMutationPaths?: string[]
 	candidate: Record<string, unknown>
 	regressionCommand?: string

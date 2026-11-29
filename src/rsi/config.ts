@@ -2,6 +2,7 @@ import * as path from "node:path"
 import { DEFAULT_PROTECTED_FILES } from "../permissions/protected-files.js"
 import type { ComputePolicy, MutationHypothesis, MutationKind, ParentSelectionPolicy, RsiConfig, WorkerHarnessMode } from "./types.js"
 import { DEFAULT_DEVELOPMENT_PROOF_RULE } from "./development-proof.js"
+import type { MutationProtectionBypass } from "./sandbox.js"
 
 export const DEFAULT_RSI_MODEL = "wxrq-qwen3.5-9b:latest"
 // Fleet eval snapshots always omit src/rsi/ (alwaysOmit in openshell.ts — the
@@ -25,6 +26,38 @@ export const DEFAULT_PROTECTED_PATHS = [
 	".headlesscode/",
 	".worktrees/",
 ]
+
+const HARNESS_EDITABLE_PROTECTED = new Set([
+	"src/rsi/",
+	"scripts/",
+	"docker/",
+	".dockerignore",
+])
+
+const TEST_EDITABLE_PROTECTED = new Set([
+	"**/*.test.ts",
+	"scripts/eval-suite/",
+	"fixtures/rsi-curriculum/",
+	"fixtures/rsi-benchmark/",
+])
+
+/**
+ * Default guardrails minus the paths an explicit bypass flag re-allows.
+ * Secrets stay protected.
+ */
+export function buildProtectedPaths(
+	options?: MutationProtectionBypass,
+): string[] {
+	return DEFAULT_PROTECTED_PATHS.filter((pattern) => {
+		if (options?.allowHarnessEdits && HARNESS_EDITABLE_PROTECTED.has(pattern)) {
+			return false
+		}
+		if (options?.allowTestEdits && TEST_EDITABLE_PROTECTED.has(pattern)) {
+			return false
+		}
+		return true
+	})
+}
 
 export interface ParsedRsiArgs {
 	config?: RsiConfig
@@ -96,10 +129,23 @@ Options:
   --proof-min-net-wins <n>      required verified task wins over the immediate parent (default: 1)
   --proof-retention-task <id>   development task that must not regress; repeat to set the frozen subset
   --proof-max-mean-token-increase <ratio>  maximum child/parent mean tokens (default: 1.1)
+  --allow-harness-edits        permit candidates to edit harness code
+                               (src/rsi/, scripts/, docker/); also
+                               HEADLESSCODE_RSI_ALLOW_HARNESS_EDITS=1.
+                               Secrets stay protected.
+  --allow-test-edits           permit candidates to edit tests/fixtures
+                               (**/*.test.ts, tests/, fixtures/); also
+                               HEADLESSCODE_RSI_ALLOW_TEST_EDITS=1.
+  --auto-activate-harness      check out the selected candidate in --repo
+                               when the run completes (clean tree required);
+                               also HEADLESSCODE_RSI_AUTO_ACTIVATE_HARNESS=1.
+                               Default records selected without touching
+                               the checkout.
   --help                       show this help
 
-The evaluator and scoring code are protected from candidates. The first run
-uses the local Qwen worker unless --model overrides it.
+The evaluator and scoring code are protected from candidates unless
+--allow-harness-edits is passed. The first run uses the local Qwen worker
+unless --model overrides it.
 `
 }
 
@@ -154,6 +200,13 @@ export function parseRsiArgs(argv: string[], cwd = process.cwd()): ParsedRsiArgs
 	let proofRetentionTaskIds = [...DEFAULT_DEVELOPMENT_PROOF_RULE.retentionTaskIds]
 	let proofRetentionWasConfigured = false
 	let proofMaximumMeanTokenIncreaseRatio = DEFAULT_DEVELOPMENT_PROOF_RULE.maximumMeanTokenIncreaseRatio
+	const envFlag = (name: string): boolean => {
+		const raw = process.env[name]?.trim().toLowerCase() ?? ""
+		return raw === "1" || raw === "true" || raw === "yes"
+	}
+	let allowHarnessEdits = envFlag("HEADLESSCODE_RSI_ALLOW_HARNESS_EDITS")
+	let allowTestEdits = envFlag("HEADLESSCODE_RSI_ALLOW_TEST_EDITS")
+	let autoActivateHarness = envFlag("HEADLESSCODE_RSI_AUTO_ACTIVATE_HARNESS")
 
 	const take = (index: number, name: string): [string, number] => {
 		const value = argv[index + 1]
@@ -428,6 +481,15 @@ export function parseRsiArgs(argv: string[], cwd = process.cwd()): ParsedRsiArgs
 				case "--keep-worktrees":
 					keepWorktrees = true
 					break
+				case "--allow-harness-edits":
+					allowHarnessEdits = true
+					break
+				case "--allow-test-edits":
+					allowTestEdits = true
+					break
+				case "--auto-activate-harness":
+					autoActivateHarness = true
+					break
 				default:
 					throw new Error(`unknown improve argument: ${arg}`)
 			}
@@ -478,7 +540,10 @@ export function parseRsiArgs(argv: string[], cwd = process.cwd()): ParsedRsiArgs
 				maxTrajectories: adaptiveTrajectories,
 				maxTotalIterations: adaptiveIterations,
 				maxRuntimeMs: adaptiveRuntime,
-				protectedPaths: [...DEFAULT_PROTECTED_PATHS],
+				protectedPaths: buildProtectedPaths({ allowHarnessEdits, allowTestEdits }),
+				...(allowHarnessEdits ? { allowHarnessEdits: true } : {}),
+				...(allowTestEdits ? { allowTestEdits: true } : {}),
+				...(autoActivateHarness ? { autoActivateHarness: true } : {}),
 				developmentProofRule: {
 					minimumNetWins: proofMinimumNetWins,
 					retentionTaskIds: proofRetentionTaskIds,

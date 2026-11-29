@@ -1316,6 +1316,9 @@ export async function runRsi(config: RsiConfig, hooks: RsiHooks = {}, queueOverr
 	if (finishedEarly) return run
 
 	run.finishedAt = now()
+	if (config.autoActivateHarness && !config.dryRun && run.selected) {
+		deploySelectedHarness(config, run, (line) => log(hooks, line))
+	}
 	const report = formatRunReport(run, config)
 	const reportPath = `${config.archiveDir}/${run.runId}.md`
 	if (!config.dryRun) {
@@ -1331,6 +1334,60 @@ export async function runRsi(config: RsiConfig, hooks: RsiHooks = {}, queueOverr
 		if (campaignHeartbeat) clearInterval(campaignHeartbeat)
 		if (fleetQueue) await fleetQueue.close()
 	}
+}
+
+/**
+ * Opt-in autonomous deployment for real RSI loops. Default runs only record
+ * `selected`; with `autoActivateHarness` the supervisor checks out the
+ * selected candidate commit in repoRoot (clean tree required) so the next
+ * run starts from the improved harness.
+ */
+export function deploySelectedHarness(
+	config: Pick<RsiConfig, "repoRoot" | "dryRun" | "autoActivateHarness">,
+	run: Pick<RsiRunRecord, "selected" | "candidates">,
+	log: (line: string) => void = () => undefined,
+): string | undefined {
+	if (!config.autoActivateHarness || config.dryRun || !run.selected) {
+		return undefined
+	}
+	const selected = run.candidates.find((entry) => entry.id === run.selected)
+	if (!selected) {
+		throw new Error(
+			"cannot auto-activate unknown selected candidate " + `${run.selected}`,
+		)
+	}
+	const commit = selected.commits[0] ?? selected.parentCommit
+	if (!commit || !/^[a-f0-9]{40}$/.test(commit)) {
+		throw new Error(
+			"cannot auto-activate selected candidate " +
+				`${selected.id} without a committed harness`,
+		)
+	}
+	const status = execFileSync(
+		"git",
+		["status", "--porcelain=v1", "-z"],
+		{ cwd: config.repoRoot, encoding: "buffer" },
+	)
+		.toString("utf8")
+		.trim()
+	if (status) {
+		throw new Error(
+			"cannot auto-activate harness with a dirty working tree; " +
+				"commit or stash first",
+		)
+	}
+	execFileSync(
+		"git",
+		["rev-parse", "--verify", `${commit}^{commit}`],
+		{ cwd: config.repoRoot, stdio: "pipe" },
+	)
+	execFileSync(
+		"git",
+		["checkout", commit],
+		{ cwd: config.repoRoot, stdio: "pipe" },
+	)
+	log(`[rsi] auto-activated harness ${selected.id} at ${commit}`)
+	return commit
 }
 
 export function improveRunOutcome(run: Pick<RsiRunRecord, "runId" | "selected"> & { proofCampaign?: Pick<NonNullable<RsiRunRecord["proofCampaign"]>, "state"> }, dryRun: boolean): { output: string; exitCode: number } {

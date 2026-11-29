@@ -13,7 +13,10 @@ import type { CandidateRecord, CommandRunner, RsiConfig, TrialResult, WorkerHarn
 import { ADVERSARIAL_COMMAND, ADVERSARIAL_RUNNER_PATH, ADVERSARIAL_TESTS_PATH } from "./adversarial.js"
 import { openRouterProfileForModel, RSI_DEFAULT_OPENROUTER_PROFILE_ID } from "./inference-broker.js"
 import { effectiveWorkerHarnessMode, workerHarnessCliPath, validWorkerHarnessRuntimeIdentity } from "./worker-harness.js"
-import { mutationSnapshotProtectedPathViolations } from "./sandbox.js"
+import {
+	mutationSnapshotProtectedPathViolations,
+	type MutationProtectionBypass,
+} from "./sandbox.js"
 import type { EmergencyControl } from "../control/emergency-controller.js"
 import { evaluatorImageReference, resolveEvaluatorPolicySha256, resolveEvaluatorRuntimeIdentity, snapshotEvaluatorPolicy, type EvaluatorRuntimeIdentity } from "./evaluator-runtime.js"
 
@@ -105,9 +108,25 @@ function pathIsSafe(relativePath: string): boolean {
 	return relativePath.length > 0 && !relativePath.includes("\0") && !path.posix.isAbsolute(relativePath) && !relativePath.split("/").some((part) => part === ".." || part === "")
 }
 
-function alwaysOmit(relativePath: string): boolean {
+function alwaysOmit(
+	relativePath: string,
+	config?: MutationProtectionBypass,
+): boolean {
 	const normalized = relativePath.replaceAll("\\", "/")
-	return normalized.startsWith("__headlesscode_rsi_adversarial__/") || findMatchingPattern(normalized, [...DEFAULT_PROTECTED_FILES, "shared/openshell/headlesscode-policy.yaml", ".headlesscode/", ".worktrees/", "node_modules/", "src/rsi/", "src/campaigncontrol/", "scripts/eval-suite/", "fixtures/rsi-benchmark/", "__rsi_benchmark_verifier__/"]) !== null
+	const omitted = [
+		...DEFAULT_PROTECTED_FILES,
+		"shared/openshell/headlesscode-policy.yaml",
+		".headlesscode/",
+		".worktrees/",
+		"node_modules/",
+		...(config?.allowHarnessEdits ? [] : ["src/rsi/" as const]),
+		"src/campaigncontrol/",
+		"scripts/eval-suite/",
+		"fixtures/rsi-benchmark/",
+		"__rsi_benchmark_verifier__/",
+	]
+	const adversarial = normalized.startsWith("__headlesscode_rsi_adversarial__/")
+	return adversarial || findMatchingPattern(normalized, omitted) !== null
 }
 
 function writeCampaignControlSnapshotShim(snapshot: string): void {
@@ -123,15 +142,59 @@ function writeCampaignControlSnapshotShim(snapshot: string): void {
 
 function sha256Buffer(value: Buffer): string { return createHash("sha256").update(value).digest("hex") }
 
+/**
+ * Protected paths changed by a candidate/worker snapshot: the harness
+ * mutation check plus supervisor-omitted, metadata, and node_modules
+ * files. One helper for both patch-import paths so they cannot drift.
+ */
+function snapshotViolations(
+	files: string[],
+	config: RsiConfig,
+	forbiddenMetadata: Set<string>,
+): string[] {
+	const extraOmitted = (file: string): boolean =>
+		alwaysOmit(file, config) ||
+		file === "node_modules" ||
+		forbiddenMetadata.has(file)
+	return [
+		...new Set([
+			...mutationSnapshotProtectedPathViolations(
+				files,
+				config.protectedPaths,
+				config,
+			),
+			...files.filter(extraOmitted),
+		]),
+	]
+}
+
 function shouldInclude(relativePath: string, mode: IsolatedRunOptions["mode"], config: RsiConfig): boolean {
-	if (alwaysOmit(relativePath)) return false
+	if (alwaysOmit(relativePath, config)) return false
 	if (mode === "mutation") {
-		if (mutationSnapshotProtectedPathViolations([relativePath], config.protectedPaths).length > 0) return false
+		const snapshotBlocked =
+			mutationSnapshotProtectedPathViolations(
+				[relativePath],
+				config.protectedPaths,
+				config,
+			).length > 0
+		if (snapshotBlocked) return false
 		// These are supervisor-controlled RSI policy/evaluation inputs. Enforce
-		// their exclusion even when a caller supplies an incomplete protectedPaths list.
+		// their exclusion even when a caller supplies an incomplete list,
+		// unless the matching explicit bypass flag is set.
 		const segments = relativePath.split("/")
-		if (segments.includes("__tests__") || /(?:^|\/)(?:test|spec)\.[^/]+$/.test(relativePath) || /\.(?:test|spec)\.[^/]+$/.test(relativePath)) return false
-		if (findMatchingPattern(relativePath, ["src/rsi/", "tests/", "test/", "scripts/", "fixtures/"]) !== null) return false
+		const testPath =
+			segments.includes("__tests__") ||
+			/(?:^|\/)(?:test|spec)\.[^/]+$/.test(relativePath) ||
+			/\.(?:test|spec)\.[^/]+$/.test(relativePath)
+		if (!config.allowTestEdits && testPath) return false
+		const hardExcluded = [
+			...(config.allowHarnessEdits ? [] : ["src/rsi/", "scripts/"]),
+			...(config.allowTestEdits ? [] : ["tests/", "test/", "fixtures/"]),
+		]
+		const hardBlocked =
+			hardExcluded.length > 0 &&
+			findMatchingPattern(relativePath, hardExcluded) !== null
+		if (hardBlocked) return false
 		if (findMatchingPattern(relativePath, config.protectedPaths) !== null) return false
 	}
 	return true
@@ -532,7 +595,7 @@ function applyCandidatePatch(snapshot: string, snapshotBase: string, candidate: 
 	const invalidModes = changes.filter((change) => change.status !== "D" && change.mode !== "100644" && change.mode !== "100755")
 	if (invalidModes.length > 0) throw new Error(`OpenShell mutation artifact contains symlinks, submodules, or special files: ${invalidModes.map((change) => change.path).join(", ")}`)
 	const forbiddenMetadata = new Set([".gitattributes", ".gitmodules", ".gitignore"])
-	const violations = [...new Set([...mutationSnapshotProtectedPathViolations(files, config.protectedPaths), ...files.filter((file) => alwaysOmit(file) || file === "node_modules" || forbiddenMetadata.has(file))])]
+	const violations = snapshotViolations(files, config, forbiddenMetadata)
 	if (violations.length > 0) throw new Error(`OpenShell mutation artifact changed protected paths: ${violations.join(", ")}`)
 	const commits = execFileSync("git", ["rev-list", "--count", `${snapshotBase}..HEAD`], { cwd: snapshot, encoding: "utf8" }).trim()
 	if (Number(commits) === 0 || files.length === 0) throw new Error("OpenShell mutation produced no committed source changes")
@@ -566,7 +629,7 @@ export function applyFleetMutationPatch(patch: Buffer, candidate: CandidateRecor
 		const invalidModes = changes.filter((change) => change.status !== "D" && change.mode !== "100644" && change.mode !== "100755")
 		if (invalidModes.length > 0) throw new Error(`fleet worker patch contains symlinks or special files: ${invalidModes.map((change) => change.path).join(", ")}`)
 		const forbiddenMetadata = new Set([".gitattributes", ".gitmodules", ".gitignore"])
-		const violations = [...new Set([...mutationSnapshotProtectedPathViolations(files, config.protectedPaths), ...files.filter((file) => alwaysOmit(file) || file === "node_modules" || forbiddenMetadata.has(file))])]
+		const violations = snapshotViolations(files, config, forbiddenMetadata)
 		if (violations.length > 0) throw new Error(`fleet worker patch changed protected paths: ${violations.join(", ")}`)
 		execFileSync("git", ["-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", `RSI candidate ${candidate.id}`], { cwd: candidate.worktree, stdio: "pipe" })
 		return files
@@ -818,19 +881,19 @@ export async function runOpenShellMutation(candidate: CandidateRecord, config: R
 			"test -r /opt/headlesscode/tsconfig.json",
 			"test -r /opt/headlesscode/package-lock.json",
 			'test "$(git -C /workspace rev-list --count HEAD)" = 1',
-			"test ! -e /workspace/src/rsi",
-			"test ! -e /workspace/scripts",
-			"test ! -e /workspace/tests",
-			"test ! -e /workspace/test",
-			"test ! -e /workspace/fixtures",
+			...(config.allowHarnessEdits ? [] : ["test ! -e /workspace/src/rsi"]),
+			...(config.allowHarnessEdits ? [] : ["test ! -e /workspace/scripts"]),
+			...(config.allowTestEdits ? [] : ["test ! -e /workspace/tests"]),
+			...(config.allowTestEdits ? [] : ["test ! -e /workspace/test"]),
+			...(config.allowTestEdits ? [] : ["test ! -e /workspace/fixtures"]),
 			"test ! -e /workspace/__rsi_benchmark_verifier__",
 			"test ! -e /workspace/package.json",
 			"test ! -e /workspace/package-lock.json",
-			"test ! -e /workspace/docker",
-			"test ! -e /workspace/.dockerignore",
+			...(config.allowHarnessEdits ? [] : ["test ! -e /workspace/docker"]),
+			...(config.allowHarnessEdits ? [] : ["test ! -e /workspace/.dockerignore"]),
 			"test ! -e /workspace/.env",
 			"test ! -e /workspace/.headlesscode",
-			"test ! -e /opt/headlesscode/src/rsi",
+			...(config.allowHarnessEdits ? [] : ["test ! -e /opt/headlesscode/src/rsi"]),
 			"test ! -e /opt/headlesscode/scripts/eval-suite",
 			"test ! -e /opt/headlesscode/scripts/rsi-benchmark/task-spec.mjs",
 			"test ! -e /opt/headlesscode/fixtures/rsi-benchmark",

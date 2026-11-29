@@ -80,6 +80,9 @@ export function workerHarnessConfigDigest(config: RsiConfig, identity: {
 		evalCommands: [...config.evalCommands],
 		hiddenEvalCommands: [...config.hiddenEvalCommands],
 		protectedPaths: [...config.protectedPaths].sort(),
+		allowHarnessEdits: config.allowHarnessEdits ?? false,
+		allowTestEdits: config.allowTestEdits ?? false,
+		autoActivateHarness: config.autoActivateHarness ?? false,
 		proofProtocolDigest: identity.proofProtocolDigest,
 	}
 	return createHash("sha256").update(JSON.stringify(canonicalConfigValue(comparable))).digest("hex")

@@ -282,6 +282,22 @@ export interface RsiConfig {
 	maxTotalIterations?: number
 	maxRuntimeMs?: number
 	protectedPaths: string[]
+	/**
+	 * Opt-in RSI self-improvement bypasses. All default to false (safe):
+	 * - allowHarnessEdits permits mutation of harness code (src/rsi, scripts,
+	 *   docker) that is otherwise hard-protected from candidates.
+	 * - allowTestEdits permits mutation of test and fixture paths.
+	 * Secrets (.env, keys, PEMs), the supervisor policy, archives, worktrees,
+	 * and benchmark verifier material stay protected in every mode.
+	 */
+	allowHarnessEdits?: boolean
+	allowTestEdits?: boolean
+	/**
+	 * Opt-in autonomous deployment. When true, a completed run with a
+	 * selected candidate checks out that commit in repoRoot (clean tree
+	 * required). Default false records `selected` without touching checkout.
+	 */
+	autoActivateHarness?: boolean
 	/** Allowlist for campaign mutations; every changed file must match. */
 	allowedMutationPaths?: string[]
 	/** Fixed synthetic campaign evaluation; skips HCL development proof. */

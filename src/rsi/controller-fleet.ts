@@ -84,6 +84,8 @@ export function fleetPayload(config: RsiConfig, candidate: CandidateRecord, snap
 		maxIterations: config.maxIterations,
 		timeoutMs: config.commandTimeoutMs,
 		protectedPaths: config.protectedPaths,
+		...(config.allowHarnessEdits ? { allowHarnessEdits: true as const } : {}),
+		...(config.allowTestEdits ? { allowTestEdits: true as const } : {}),
 		...(config.allowedMutationPaths
 			? { allowedMutationPaths: [...config.allowedMutationPaths] }
 			: {}),

@@ -31,7 +31,12 @@ export function validateCandidateParent(candidate: CandidateRecord, run: RsiRunR
 		execFileSync("git", ["merge-base", "--is-ancestor", run.baseCommit, parentCommit], { cwd: config.repoRoot, stdio: "ignore" })
 	} catch { throw new CandidateLineageError(`candidate parent ${candidate.parent} is outside the frozen run base lineage`) }
 	const inheritedPaths = execFileSync("git", ["diff", "--name-only", "-z", "--no-renames", run.baseCommit, parentCommit], { cwd: config.repoRoot, encoding: "buffer" }) as Buffer
-	const violations = mutationSnapshotProtectedPathViolations(inheritedPaths.toString("utf8").split("\0").filter(Boolean), config.protectedPaths)
+	const inherited = inheritedPaths.toString("utf8").split("\0").filter(Boolean)
+	const violations = mutationSnapshotProtectedPathViolations(
+		inherited,
+		config.protectedPaths,
+		config,
+	)
 	if (violations.length > 0) throw new CandidateLineageError(`candidate parent ${candidate.parent} inherits protected path changes: ${violations.join(", ")}`)
 }
 

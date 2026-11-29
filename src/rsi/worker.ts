@@ -178,6 +178,8 @@ export function taskConfig(payload: FleetJobPayload, root: string, queue: Postgr
 		keepWorktrees: true,
 		maxIterations: payload.maxIterations,
 		protectedPaths: payload.protectedPaths,
+		...(payload.allowHarnessEdits ? { allowHarnessEdits: true as const } : {}),
+		...(payload.allowTestEdits ? { allowTestEdits: true as const } : {}),
 		commandTimeoutMs: payload.timeoutMs,
 		computePolicy: (payload.candidate.computePolicy as ComputePolicy | undefined) ?? "single",
 		mutationKind: payload.candidate.mutationKind as MutationKind | undefined,
@@ -220,7 +222,14 @@ function candidateFromPayload(payload: FleetJobPayload, root: string): Candidate
 	}
 }
 
-function verifySanitizedBundle(root: string, expectedCommit: string, jobKind: FleetJobLease["job"]["jobKind"], protectedPaths: string[] = [], adversarialEvaluation?: FleetJobPayload["adversarialEvaluation"]): void {
+function verifySanitizedBundle(
+	root: string,
+	expectedCommit: string,
+	jobKind: FleetJobLease["job"]["jobKind"],
+	protectedPaths: string[] = [],
+	adversarialEvaluation?: FleetJobPayload["adversarialEvaluation"],
+	bypass?: { allowHarnessEdits?: boolean; allowTestEdits?: boolean },
+): void {
 	const actual = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
 	if (actual !== expectedCommit) throw new Error("fleet snapshot commit did not match the queued digest-bound commit")
 	const count = execFileSync("git", ["rev-list", "--count", "--all"], { cwd: root, encoding: "utf8" }).trim()
@@ -238,9 +247,44 @@ function verifySanitizedBundle(root: string, expectedCommit: string, jobKind: Fl
 		const [mode] = entry.slice(0, tab).split(" ")
 		const relativePath = entry.slice(tab + 1).replaceAll("\\", "/")
 		if (mode !== "100644" && mode !== "100755") throw new Error("fleet snapshot contains a symlink, submodule or special file")
-		if (jobKind === "mutation" && mutationSnapshotProtectedPathViolations([relativePath], protectedPaths).length > 0) throw new Error(`fleet mutation snapshot contains a protected path: ${relativePath}`)
-		if (relativePath === ".env" || relativePath.startsWith(".env.") || relativePath.startsWith("src/rsi/") || relativePath.startsWith(".headlesscode/") || relativePath.startsWith("scripts/eval-suite/") || (jobKind === "mutation" && (relativePath.startsWith("fixtures/rsi-curriculum/") || relativePath.startsWith("fixtures/rsi-benchmark/") || relativePath.startsWith("scripts/") || relativePath.startsWith("tests/") || relativePath.startsWith("test/") || relativePath.includes("/__tests__/") || /(?:^|\/)\D[^/]*\.(?:test|spec)\.[^/]+$/.test(relativePath)))) {
-			throw new Error(`fleet snapshot contains protected evaluator or credential material: ${relativePath}`)
+		const policyHits = mutationSnapshotProtectedPathViolations(
+			[relativePath],
+			protectedPaths,
+			bypass,
+		)
+		const blockedByPolicy = policyHits.length > 0
+		if (jobKind === "mutation" && blockedByPolicy) {
+			throw new Error(
+				`fleet mutation snapshot contains a protected path: ${relativePath}`,
+			)
+		}
+		const harnessBlocked =
+			!bypass?.allowHarnessEdits && relativePath.startsWith("src/rsi/")
+		const testPrefixes = [
+			"fixtures/rsi-curriculum/",
+			"fixtures/rsi-benchmark/",
+			"scripts/",
+			"tests/",
+			"test/",
+		]
+		const testPathMatched =
+			!bypass?.allowTestEdits &&
+			jobKind === "mutation" &&
+			(relativePath.includes("/__tests__/") ||
+				testPrefixes.some((prefix) => relativePath.startsWith(prefix)) ||
+				/(?:^|\/)\D[^/]*\.(?:test|spec)\.[^/]+$/.test(relativePath))
+		const sensitive =
+			relativePath === ".env" ||
+			relativePath.startsWith(".env.") ||
+			harnessBlocked ||
+			relativePath.startsWith(".headlesscode/") ||
+			relativePath.startsWith("scripts/eval-suite/") ||
+			testPathMatched
+		if (sensitive) {
+			throw new Error(
+				"fleet snapshot contains protected evaluator or credential material: " +
+					`${relativePath}`,
+			)
 		}
 		if ((jobKind === "training" || jobKind === "model-evaluation") && !relativePath.startsWith(".headlesscode-rsi-model/")) {
 			// Model jobs may include ordinary application source, but reject any accidental
@@ -305,7 +349,14 @@ async function executeLease(lease: FleetJobLease, options: RsiWorkerOptions, sig
 		execFileSync("git", ["init", "--bare", "--quiet", verifyRoot], { cwd: root, stdio: "pipe" })
 		execFileSync("git", ["bundle", "verify", bundlePath], { cwd: verifyRoot, stdio: "pipe" })
 		execFileSync("git", ["clone", "--quiet", "--no-hardlinks", bundlePath, repoRoot], { cwd: root, stdio: "pipe" })
-		verifySanitizedBundle(repoRoot, payload.snapshotCommit, lease.job.jobKind, payload.protectedPaths, payload.adversarialEvaluation)
+		verifySanitizedBundle(
+			repoRoot,
+			payload.snapshotCommit,
+			lease.job.jobKind,
+			payload.protectedPaths,
+			payload.adversarialEvaluation,
+			payload,
+		)
 		if (lease.job.jobKind === "mutation") verifyWorkerHarnessPayload(payload, repoRoot)
 		const candidate = candidateFromPayload(payload, repoRoot)
 		const config = taskConfig(payload, repoRoot, options.queue)
