@@ -51,7 +51,14 @@ export interface ChatCliDependencies {
 	forceExit: (code: number) => never
 }
 
-export interface ChatCliOptions { workspaceRoot: string; resumeId?: string; model?: string; mode?: string; help: boolean }
+export interface ChatCliOptions {
+	workspaceRoot: string
+	resumeId?: string
+	model?: string
+	mode?: string
+	quietSkills?: boolean
+	help: boolean
+}
 
 const DEFAULT_MODE = "code"
 const MAX_SESSION_MESSAGES = 50_000
@@ -146,11 +153,17 @@ export function parseChatArgs(argv: string[], cwd = process.cwd()): ChatCliOptio
 	let resumeId: string | undefined
 	let model: string | undefined
 	let mode: string | undefined
+	let quietSkills = false
 	let help = false
 	for (let index = 0; index < argv.length; index++) {
 		const arg = argv[index]
 		if (arg === "--help" || arg === "-h") help = true
-		else if (["--workspace", "--resume", "--model", "--mode"].includes(arg)) {
+		else if (
+			arg === "--quiet-skills"
+			|| arg === "--no-skill-warnings"
+		) {
+			quietSkills = true
+		} else if (["--workspace", "--resume", "--model", "--mode"].includes(arg)) {
 			const value = argv[++index]
 			if (!value || value.startsWith("--")) throw new Error(`${arg} requires a value`)
 			if (arg === "--workspace") workspaceRoot = path.resolve(cwd, value)
@@ -159,7 +172,14 @@ export function parseChatArgs(argv: string[], cwd = process.cwd()): ChatCliOptio
 			else mode = value
 		} else throw new Error(`Unknown chat option: ${arg}`)
 	}
-	return { workspaceRoot, ...(resumeId ? { resumeId } : {}), ...(model ? { model } : {}), ...(mode ? { mode } : {}), help }
+	return {
+		workspaceRoot,
+		...(resumeId ? { resumeId } : {}),
+		...(model ? { model } : {}),
+		...(mode ? { mode } : {}),
+		...(quietSkills ? { quietSkills } : {}),
+		help,
+	}
 }
 
 export async function chatMain(argv: string[], deps: ChatCliDependencies): Promise<number> {
@@ -555,7 +575,9 @@ export function parseSlashCommand(line: string): { name: string; args: string[] 
 }
 
 export function chatUsage(): string {
-	return "Usage: headlesscode chat [--workspace <path>] [--resume <id>] [--model <model>] [--mode <mode>]"
+	return "Usage: headlesscode chat [--workspace <path>]"
+		+ " [--resume <id>] [--model <model>] [--mode <mode>]"
+		+ " [--quiet-skills]"
 }
 
 export function chatHelp(): string {
