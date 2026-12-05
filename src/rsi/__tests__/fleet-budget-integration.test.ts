@@ -1,7 +1,6 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
-import { existsSync } from "node:fs"
 import * as fs from "node:fs/promises"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -9,20 +8,11 @@ import { test } from "node:test"
 import { FleetBudgetInferenceLedger } from "../fleet-budget-ledger.js"
 import { RSI_MUSE_OPENROUTER_BILLING_MODEL, RSI_MUSE_OPENROUTER_MODEL, startOpenRouterBroker } from "../inference-broker.js"
 import type { OpenRouterBrokerLimits } from "../inference-broker.js"
+import { requiredFleetTestRoot, shouldSkipFleetTest } from "../../campaigncontrol/__tests__/fleet-test-source.js"
 
-// fleetSourceRoot (below) throws when no private Fleet checkout is
-// present; probe it here so the file SKIPs instead of failing. Function
-// declarations hoist, so calling it before its definition is safe.
-let fleetSourcePresent = true
-try {
-	fleetSourceRoot()
-} catch {
-	fleetSourcePresent = false
-}
-if (!fleetSourcePresent) {
-	console.log("SKIP fleet-budget integration: private source absent")
-	process.exit(0)
-}
+// Shared probe (#180): SKIP (exit 0) when the private Fleet source is
+// not staged; throw naming the bridge when the env root is misconfigured.
+if (shouldSkipFleetTest("fleet-budget integration")) process.exit(0)
 
 const fakeKey = "fleet-integration-private-test-key"
 const keyIdentity = createHash("sha256").update(fakeKey).digest("hex")
@@ -48,22 +38,10 @@ function setupPaths(home: string) {
   return { campaign, control, credential: path.join(campaign, "test-key"), config: path.join(campaign, "config.json"), controlFile: path.join(control, "control.json") }
 }
 
-function isPrivateFleetSource(root: string): boolean {
-	const bridge = path.join(root, "operations", "campaign_budget_bridge.py")
-	if (!existsSync(bridge) || !existsSync(path.join(root, "operations", "campaign_budget.py"))) return false
-	const remote = spawnSync("git", ["remote", "get-url", "origin"], { cwd: root, encoding: "utf8", timeout: 2_000 })
-	return remote.status === 0 && /^(?:git@github\.com:Capsize-Games\/fleet-security-watch\.git|https:\/\/github\.com\/Capsize-Games\/fleet-security-watch\.git)$/.test(remote.stdout.trim())
-}
-
 function fleetSourceRoot(): string {
-	const candidates = [
-		path.resolve(process.cwd(), "../fleet-security-watch"),
-		path.resolve(process.cwd(), "../../fleet-security-watch"),
-		path.join(os.homedir(), "Projects", "fleet-security-watch"),
-	]
-	const root = candidates.find(isPrivateFleetSource)
-	if (!root) throw new Error("private Fleet source checkout is unavailable for the real-bridge integration test")
-	return root
+	// Shared staged root (#180): the CI staging step sets
+	// FLEET_SECURITY_WATCH_TEST_ROOT; entry already skipped when unset.
+	return requiredFleetTestRoot()
 }
 
 async function privateDir(directory: string) { await fs.mkdir(directory, { recursive: true, mode: 0o700 }); await fs.chmod(directory, 0o700) }
