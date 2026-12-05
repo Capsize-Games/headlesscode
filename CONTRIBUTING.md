@@ -61,6 +61,39 @@ suite detects the missing binary, prints a clear skip message, and exits 0
   spawn/watch/review flows against a local mock LLM server, not just
   unit-level logic.
 
+## Testing
+
+`npm test` is fail-fast over every `src/**/*.test.ts` file: the first
+failure stops the run, so a red line early in the output can hide hundreds
+of unrun files behind it. The tiers below already exist implicitly — this
+table names them so a red run is diagnosable without guessing which
+external dependency a failure needs.
+
+| Tier | Command | Needs | Time | A failure means |
+| --- | --- | --- | --- | --- |
+| 0 — typecheck | `npx tsc --noEmit` | Nothing (no deps beyond `npm install`) | ~1 min | A real type error in `src/`; fix the code, never silence with `any` / `@ts-ignore` / `!`. |
+| 1 — unit + fake tests | `npm test` (full) or `npm test -- <substring>` / `npx tsx <test-file>` while iterating | Nothing: no network, no key, no private source | Minutes (~~330 files, fail-fast) | A real regression — unless the line says `SKIP`, see below. |
+| 2 — private Fleet integration | Same `npm test` run, files matching `fleet` / `repository-budget-v2` | Staged `FLEET_SECURITY_WATCH_TEST_ROOT` (private CI only, via `scripts/stage-fleet-test-source.mjs`) | Skips in seconds without it | `SKIP <label>: Fleet source not staged` + exit 0 = expected on a public checkout, not a failure. A hard error naming `operations/campaign_budget_bridge.py` = the env var is set but points nowhere usable (misconfiguration, not absence). |
+| 3 — e2e shells | `bash scripts/e2e/run.sh` (Phase 1 CLI vs mock OpenRouter); `scripts/e2e-phase*/run.sh` for orchestrator / watcher / QA / deploy flows | `npm install` only; mock server is local, no key, no network | Minutes each | The harness/CLI contract broke end-to-end; Tier 1 passing + Tier 3 red points at spawn/watch/review wiring, not unit logic. |
+| 4 — live / opt-in | Playwright browser tests inside `npm test` (`src/tools/__tests__/browser-action.test.ts`); GPU / Ollama / live-model runs | `npx playwright install chromium` for the browser tests (without it the file prints a `skip browser_action suite` line and exits 0); live runs need their own credentials/hardware | Varies | Browser file skipping = environment gap, not a regression. A live-model failure reproduces only with that backend/key — record which one in the issue. |
+
+Notes:
+
+- Tier 2 skip line is exact: `SKIP <label>: Fleet source not staged`.
+  Match that wording when adding a new Fleet-dependent entry — use the
+  shared `shouldSkipFleetTest(label)` probe in
+  `src/campaigncontrol/__tests__/fleet-test-source.ts` and exit 0.
+- Tier 4 browser skip line is exact: `skip browser_action suite:
+  Chromium is not installed for Playwright`. Do not convert skips to
+  failures to "make CI stricter" — the skips are the contract that lets a
+  fresh public clone reach a green Tier 0+1 run.
+- CI (`.github/workflows/ci.yml`) runs only on the private maintenance
+  repo: typecheck, standards/architecture gates, full `npm test` (with the
+  Fleet source staged and the Playwright browser installed), and
+  `scripts/e2e/run.sh`. Public contributors get no CI signal — a green
+  Tier 0+1 run plus clean Tier 2 skips is the merge-ready bar from a
+  public checkout.
+
 ## Repository conventions
 
 - **No new runtime dependencies without a real reason.** The project
