@@ -62,7 +62,7 @@ function removeOwnedTempRoot(root) {
  * remembered to invoke it separately — the only DIRECT check that the
  * vendored Zoo Code prompt builder still imports and runs headlessly.
  */
-const EXTRA_FILES = ["scripts/check-page-script.mjs", "scripts/check-tmpdir-project-store.mjs", "scripts/coverage.test.mjs", "scripts/check-code-standards.test.mjs", "scripts/check-architecture.test.mjs", "src/vendor/tests/smoke.ts"]
+const EXTRA_FILES = ["scripts/check-page-script.mjs", "scripts/check-tmpdir-project-store.mjs", "scripts/coverage.test.mjs", "scripts/check-code-standards.test.mjs", "scripts/check-architecture.test.mjs", "scripts/check-version-sync.test.mjs", "src/vendor/tests/smoke.ts"]
 
 function findTestFiles(dir) {
 	const found = []

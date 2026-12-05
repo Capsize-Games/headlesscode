@@ -99,6 +99,21 @@ suite detects the missing binary, prints a clear skip message, and exits 0
   logical units; a PR is a series of reviewed, individually sensible commits,
   not one giant diff.
 
+## Release workflow
+
+- `package.json`'s `version` is the single source of truth for release
+  identity. `docker/Dockerfile` documents the image tag policy: images are
+  published to `ghcr.io/capsize-games/headlesscode`, tagged with the exact
+  `package.json` version plus a floating `latest` (versioned tag for
+  reproducibility, `latest` for local experimentation only).
+- Cut a release by pushing a `v<version>` tag whose version matches
+  `package.json` exactly — `.github/workflows/publish.yml` requires the
+  tag's `package.json` version to match the pushed `v*` tag. Do not retag or
+  move an existing tag.
+- `npm run check-version` verifies every tracked in-repo image/tag reference
+  matches `package.json` (historical examples stay allow-listed with reasons
+  in `scripts/check-version-sync.mjs`). It must pass before tagging.
+
 ## Code of conduct
 
 All contributors and maintainers are expected to follow our
