@@ -1,3 +1,27 @@
+# headlesscode v1.9.19
+
+- MCP prompts parity (#193, PR #202): read-only `mcp_list_prompts` /
+  `mcp_get_prompt` discovery tools ride the session hub lifecycle next to
+  the resource tools — metadata first, full template only on explicit get,
+  string-arg validation, 64K truncation, never spliced into the system
+  prompt. `docs/mcp.md` supported list updated.
+- Version-sync check (#190, PR #202): `npm run check-version` pins
+  `package.json` as the source of truth against in-repo image pins, with a
+  self-test and a release-step doc in `CONTRIBUTING.md`.
+- Mock-LLM parent→child delegation test (#196) and UwUChat memory contract
+  proof with fake fetch (#197, PR #203): 7/7 delegation + 6/6 contract
+  tests green, docs-first contract in `docs/memory-uwuchat-contract.md`.
+- Fleet skips, dashboard token warning, test tiers, terminal coverage
+  (#180 #181 #182 #187, PR #204): shared skip probe, startup banner when
+  `HEADLESSCODE_DASHBOARD_TOKEN` is unset (warning only, no gating change),
+  documented Tier 0–4 testing, non-zero terminal coverage.
+
+## Verification
+
+- `npx tsc --noEmit` clean on merged master; targeted suites green:
+  mcp-prompts 18/18, new-task 7/7, uwuchat-contract 6/6, dashboard server
+  15/15, fleet-test-source 4/4, version-sync self-test pass.
+
 # headlesscode v1.9.18
 
 - Landed the RSI harness/test-edit bypass flags (owner-directed, #185):
