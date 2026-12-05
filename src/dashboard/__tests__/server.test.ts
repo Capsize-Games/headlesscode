@@ -14,7 +14,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 
-import { startDashboardServer } from "../server.js"
+import { startDashboardServer, warnControlPlaneAuth } from "../server.js"
 import type { Server } from "node:http"
 import { eventsFilePath } from "../../engine/events.js"
 import { runMain } from "../../test-runner.js"
@@ -347,17 +347,110 @@ async function testNonGetPostMethodsStillRejected(): Promise<void> {
 
 // ─── Runner ──────────────────────────────────────────────────────────────────
 
-const tests: Array<[string, () => Promise<void>]> = [
-	["server: GET /api/session/:id/events returns the feed + nextOffset", testEventsEndpointReturnsFeedWithNextOffset],
-	["server: events endpoint is incremental via ?since=<offset>", testEventsEndpointIncrementalSince],
-	["server: events endpoint requires repo (param or --repo)", testEventsEndpointMissingRepoParam],
-	["server: events endpoint for an unknown session -> empty feed, 200", testEventsEndpointMissingSessionIsEmpty],
-	["server: POST pause/resume write/remove .harness.pause-requested in the worktree", testPauseResumeWriteRemoveMarker],
-	["server: POST pause for an unknown session -> 404", testPauseUnknownSessionIs404],
-	["server: POST /message writes the .harness.inject-message marker (text + injectedAt)", testMessageEndpointWritesMarker],
-	["server: POST /message validates + rejects unknown sessions (404/400/405)", testMessageEndpointValidatesAndRejectsUnknown],
-	["server: POST /message respects the same optional bearer-token gate as pause/answer", testMessageEndpointRespectsAuthGate],
-	["server: non-GET/non-POST methods to unrelated routes are still rejected (405)", testNonGetPostMethodsStillRejected],
+/** Capture stderr written during fn(). */
+function captureStderr(fn: () => void): string {
+	let output = ""
+	const orig = process.stderr.write.bind(process.stderr)
+	const spy = ((chunk: unknown): boolean => {
+		output += String(chunk)
+		return true
+	}) as typeof process.stderr.write
+	process.stderr.write = spy
+	try {
+		fn()
+		return output
+	} finally {
+		process.stderr.write = orig
+	}
+}
+
+/** Capture stderr across an async fn(). */
+async function captureStderrAsync(
+	fn: () => Promise<void>,
+): Promise<string> {
+	let output = ""
+	const orig = process.stderr.write.bind(process.stderr)
+	const spy = ((chunk: unknown): boolean => {
+		output += String(chunk)
+		return true
+	}) as typeof process.stderr.write
+	process.stderr.write = spy
+	try {
+		await fn()
+		return output
+	} finally {
+		process.stderr.write = orig
+	}
+}
+
+function testWarnWithoutTokenNamesRiskAndLoopback(): void {
+	const output = captureStderr(() => warnControlPlaneAuth({}))
+	assert.match(output, /WARNING/)
+	assert.match(output, /unauthenticated/)
+	assert.match(output, /127\.0\.0\.1/)
+	assert.match(output, /HEADLESSCODE_DASHBOARD_TOKEN/)
+}
+
+function testWarnWithTokenGatesWithoutLeaking(): void {
+	const out = captureStderr(
+		() => warnControlPlaneAuth({ token: "sekret-token-value" }))
+	assert.match(out, /gated/)
+	assert.ok(!out.includes("sekret-token-value"))
+	assert.ok(!out.includes("WARNING"))
+}
+
+function testWarnEmptyStringCountsAsUnset(): void {
+	// Compose ships the token as "" — cli.ts maps that to undefined,
+	// so the empty string must take the warning path here too.
+	const output = captureStderr(() => warnControlPlaneAuth({ token: "" }))
+	assert.match(output, /WARNING/)
+}
+
+async function testStartupWithoutTokenWarns(): Promise<void> {
+	const dir = await tmpRepo()
+	const output = await captureStderrAsync(async () => {
+		const { server, port } = await startServer(dir)
+		try {
+			const { status } = await getJson(
+				`http://127.0.0.1:${port}`, "/api/summary")
+			assert.ok(status === 200 || status === 500)
+		} finally {
+			server.close()
+		}
+	})
+	await fs.rm(dir, { recursive: true, force: true })
+	assert.match(output, /WARNING/)
+	assert.match(output, /unauthenticated/)
+}
+
+async function testStartupWithTokenShowsGated(): Promise<void> {
+	const repo = await tmpRepo()
+	const output = await captureStderrAsync(async () => {
+		const server = await startDashboardServer(
+			{ port: 0, repo, token: "sekret" })
+		server.close()
+	})
+	await fs.rm(repo, { recursive: true, force: true })
+	assert.match(output, /gated/)
+	assert.ok(!output.includes("sekret"))
+}
+
+const tests: Array<[string, () => void | Promise<void>]> = [
+	["server: events feed", testEventsEndpointReturnsFeedWithNextOffset],
+	["server: events incremental via since", testEventsEndpointIncrementalSince],
+	["server: events require repo", testEventsEndpointMissingRepoParam],
+	["server: unknown session feed", testEventsEndpointMissingSessionIsEmpty],
+	["server: pause/resume marker", testPauseResumeWriteRemoveMarker],
+	["server: pause unknown 404", testPauseUnknownSessionIs404],
+	["server: POST /message writes marker", testMessageEndpointWritesMarker],
+	["server: message validates", testMessageEndpointValidatesAndRejectsUnknown],
+	["server: POST /message respects auth", testMessageEndpointRespectsAuthGate],
+	["server: rejected methods 405", testNonGetPostMethodsStillRejected],
+	["server: warn loopback", testWarnWithoutTokenNamesRiskAndLoopback],
+	["server: warn no leak", testWarnWithTokenGatesWithoutLeaking],
+	["server: empty-string token warns", testWarnEmptyStringCountsAsUnset],
+	["server: startup without token warns", testStartupWithoutTokenWarns],
+	["server: startup with token shows gated", testStartupWithTokenShowsGated],
 ]
 
 runMain("dashboard server", tests)
