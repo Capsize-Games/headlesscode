@@ -194,6 +194,30 @@ export interface DashboardServerOptions {
 	stopGraceMs?: number
 }
 
+/**
+ * Emit the control-plane auth status once at startup (#187). No token
+ * (including the empty-string compose failure mode) means every control
+ * route is unauthenticated loopback-only — loud on stderr, not silent.
+ * Never prints the token itself.
+ */
+export function warnControlPlaneAuth(options: { token?: string }): void {
+	if (options.token) {
+		process.stderr.write(
+			"[dashboard] control-plane routes are gated " +
+				"by HEADLESSCODE_DASHBOARD_TOKEN\n",
+		)
+		return
+	}
+	process.stderr.write(
+		"[dashboard] WARNING: no HEADLESSCODE_DASHBOARD_TOKEN set — " +
+			"control-plane routes (POST /api/session/*, " +
+			"POST /api/tool/execute, POST /api/checkpoints/restore, " +
+			"settings writes) are unauthenticated. " +
+			"Bound to 127.0.0.1 only. " +
+			"Set HEADLESSCODE_DASHBOARD_TOKEN to gate them.\n",
+	)
+}
+
 /** Start the dashboard HTTP server. Resolves once it's listening. */
 export function startDashboardServer(options: DashboardServerOptions): Promise<http.Server> {
 	const server = http.createServer((req, res) => {
@@ -218,6 +242,7 @@ export function startDashboardServer(options: DashboardServerOptions): Promise<h
 		server.once("error", reject)
 		server.listen(options.port, "127.0.0.1", () => {
 			server.removeListener("error", reject)
+			warnControlPlaneAuth(options)
 			resolve(server)
 		})
 	})

@@ -399,6 +399,7 @@ shell commands safe by itself.
 | `npm run typecheck` | TypeScript type check. |
 | `npm run smoke` | Vendored prompt-builder smoke test; no network. |
 | `npm test` | Unit tests using local/fake dependencies where provided. |
+| `CONTRIBUTING.md` → Testing | Test tiers: what each tier needs and what a red run means. |
 | `npm run cli -- --dry-run --workspace .` | Build this repository's system prompt. |
 | `bash scripts/e2e/run.sh` | Phase 1 CLI integration against mock OpenRouter. |
 | `bash scripts/e2e-phase2/run.sh` | Orchestrator spawn/watch/review integration. |

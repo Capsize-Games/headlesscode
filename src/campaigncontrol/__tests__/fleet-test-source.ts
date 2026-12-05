@@ -57,7 +57,7 @@ export function requiredFleetTestRoot(): string {
 	const root = path.resolve(configured)
 	const bridge = path.join(root, "operations/campaign_budget_bridge.py")
 	if (!existsSync(bridge)) {
-		throw new Error(`Required Fleet test bridge is unavailable at ${root}`)
+		throw new Error(`Required Fleet test bridge is unavailable at ${bridge}`)
 	}
 	return root
 }
