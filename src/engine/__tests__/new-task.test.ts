@@ -25,6 +25,7 @@ import { eventsDir, readEventsFile, type EventRecord } from "../events.js"
 import { createCheckpointService } from "../../checkpoints/service.js"
 import type { SessionBudget } from "../../budget/budget.js"
 import type { ChatMessage, ChatToolCall, LlmClient, LlmRequest, LlmResponse } from "../types.js"
+import type { SessionResult } from "../types.js"
 import { runMain } from "../../test-runner.js"
 
 // ─── Scripted fake LLM client (parent + child share it) ──────────────────────
@@ -141,55 +142,189 @@ async function readAllEventFeeds(ws: string): Promise<Map<string, EventRecord[]>
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
-async function testChildCompletesAndResultFlowsBack(): Promise<void> {
+async function testChildReadEditFlow(): Promise<void> {
 	const ws = await fs.mkdtemp(path.join(os.tmpdir(), "hc-newtask-ok-"))
 	try {
-		// One shared script consumed in execution order: the parent's first
-		// turn delegates, the child writes a file and completes, then the
-		// parent completes.
-		const client = new ScriptedLlmClient([
-			{ message: toolCall("new_task", { mode: "code", message: "write child.txt", todos: null }) },
-			{ message: toolCall("write_to_file", { path: "child.txt", content: "written by child" }) },
-			{ message: toolCall("attempt_completion", { result: "Child done: wrote child.txt" }) },
-			{ message: toolCall("attempt_completion", { result: "Parent done after delegation" }) },
-		])
-		const session = await makeSession({ task: "delegate a sub-step", client, workspaceRoot: ws })
+		await fs.writeFile(path.join(ws, "seed.txt"), "seed content")
+		const client = new ScriptedLlmClient(parentDelegatesChildReadsEdits())
+		const session = await makeSession({
+			task: "delegate a sub-step",
+			client,
+			workspaceRoot: ws,
+		})
 		const result = await session.run()
 
-		assert.equal(result.status, "success", `expected success, got ${JSON.stringify(result)}`)
-		assert.equal(result.result, "Parent done after delegation")
-		// The child ran in the SAME workspace and its edit is on disk.
-		assert.equal(await fs.readFile(path.join(ws, "child.txt"), "utf-8"), "written by child")
-		// The child's final answer came back as the new_task tool's result.
-		const callId = findNewTaskCallId(session.state.messages)
-		const toolMsg = findToolResult(session.state.messages, callId)
-		assert.ok(toolMsg, "new_task tool result should be in the parent's history")
-		assert.match(toolMsg.content ?? "", /Child done: wrote child\.txt/)
-		assert.doesNotMatch(toolMsg.content ?? "", /^\[Error\]/, "a successful child is NOT an error result")
-
-		// Event feed integration: parent + child each get their OWN .jsonl
-		// feed (no collision), and the child's records carry the lineage
-		// fields for the dashboard to render nesting later.
-		const feeds = await readAllEventFeeds(ws)
-		assert.equal(feeds.size, 2, `expected 2 session feeds (parent+child), got ${[...feeds.keys()].join(", ")}`)
-		const childId = [...feeds.keys()].find((id) => feeds.get(id)!.some((r) => r.recursionDepth === 1))
-		const parentId = [...feeds.keys()].find((id) => id !== childId)
-		assert.ok(parentId && childId, "expected one root and one child session feed")
-		const childRecords = feeds.get(childId)!
-		assert.ok(childRecords.length > 0)
-		for (const record of childRecords) {
-			assert.equal(record.parentSessionId, parentId, "every child event stamps its parent session id")
-			assert.equal(record.recursionDepth, 1, "every child event stamps its recursion depth")
-		}
-		const parentRecords = feeds.get(parentId)!
-		assert.ok(parentRecords.length > 0)
-		for (const record of parentRecords) {
-			assert.equal(record.parentSessionId, undefined, "root events carry no parentSessionId")
-			assert.equal(record.recursionDepth, undefined, "root events carry no recursionDepth")
-		}
+		await assertParentSucceeded(result, ws, session)
 	} finally {
 		await fs.rm(ws, { recursive: true, force: true })
 	}
+}
+
+/** Parent success: delegation result, child edit, child result back. */
+async function assertParentSucceeded(
+	result: SessionResult,
+	ws: string,
+	session: HeadlessSession,
+): Promise<void> {
+	assert.equal(result.status, "success")
+	assert.equal(result.result, "Parent done after delegation")
+	// The child ran in the SAME workspace and did one read + edit.
+	await assertChildEdit(ws)
+	// The child's final answer flowed back as the tool result.
+	const toolMsg = childResultMessage(session)
+	assertChildResult(toolMsg)
+
+	await assertChildLineage(ws, session, toolMsg)
+}
+
+/** The child result is a success message quoting the child's answer. */
+function assertChildResult(toolMsg: ChatMessage | undefined): void {
+	assert.ok(toolMsg, "new_task tool result in parent history")
+	assert.match(toolMsg.content ?? "", /Child done: saw seed/)
+	assert.doesNotMatch(toolMsg.content ?? "", /^\[Error\]/)
+}
+
+/** The new_task tool result message from the parent's history. */
+function childResultMessage(session: HeadlessSession): ChatMessage | undefined {
+	const callId = findNewTaskCallId(session.state.messages)
+	return findToolResult(session.state.messages, callId)
+}
+
+/** Feed ids: child (depth 1) plus the other (root) id. */
+function childAndParentIds(feeds: Map<string, EventRecord[]>): {
+	childId: string | undefined
+	parentId: string | undefined
+} {
+	const childId = childFeedId(feeds)
+	const parentId = [...feeds.keys()].find((id) => id !== childId)
+	return { childId, parentId }
+}
+
+/** Parent/child feed lineage + child read/edit + parent resume checks. */
+async function assertChildLineage(
+	ws: string,
+	session: HeadlessSession,
+	toolMsg: ChatMessage | undefined,
+): Promise<void> {
+	// Parent + child each get their OWN .jsonl feed; the child
+	// records carry the lineage fields for the dashboard.
+	const feeds = await readAllEventFeeds(ws)
+	assert.equal(feeds.size, 2)
+	const { childId, parentId } = childAndParentIds(feeds)
+	assert.ok(parentId && childId, "expected one root + child feed")
+	await assertChildFeed(feeds.get(childId)!, parentId)
+	await assertParentFeed(feeds.get(parentId)!)
+	// The parent resumed AFTER observing the child: its final
+	// completion turn comes later in history than the tool result.
+	assertParentResumed(session, toolMsg)
+}
+
+/** Child feed: lineage fields, one read + one edit. */
+async function assertChildFeed(
+	childRecords: EventRecord[],
+	parentId: string,
+): Promise<void> {
+	assert.ok(childRecords.length > 0)
+	assertChildEventLineage(childRecords, parentId)
+	const childTools = childToolNames(childRecords)
+	assert.ok(childTools.includes("read_file"), "child read ran")
+	assert.ok(childTools.includes("write_to_file"), "child edit ran")
+}
+
+/** Parent feed: lineage fields absent. */
+async function assertParentFeed(parentRecords: EventRecord[]): Promise<void> {
+	assert.ok(parentRecords.length > 0)
+	assertRootEventLineage(parentRecords)
+}
+
+/** Parent completion lands AFTER the child result in history. */
+function assertParentResumed(
+	session: HeadlessSession,
+	toolMsg: ChatMessage | undefined,
+): void {
+	const completionIdx = findCompletionAfter(session.state.messages, toolMsg)
+	assert.ok(completionIdx >= 0, "parent completes after the child result")
+}
+
+/** Every child event stamps its parent session id + depth 1. */
+function assertChildEventLineage(
+	records: EventRecord[],
+	parentId: string,
+): void {
+	for (const record of records) {
+		assert.equal(record.parentSessionId, parentId)
+		assert.equal(record.recursionDepth, 1)
+	}
+}
+
+/** Root events carry no lineage fields. */
+function assertRootEventLineage(records: EventRecord[]): void {
+	for (const record of records) {
+		assert.equal(record.parentSessionId, undefined)
+		assert.equal(record.recursionDepth, undefined)
+	}
+}
+
+/** Shared script in order: parent delegates, child reads + writes. */
+function parentDelegatesChildReadsEdits(): ScriptStep[] {
+	const delegateArgs = { mode: "code", message: "write it", todos: null }
+	const writeArgs = { path: "child.txt", content: "written by child" }
+	const delegate = toolCall("new_task", delegateArgs)
+	const read = toolCall("read_file", { path: "seed.txt" })
+	const write = toolCall("write_to_file", writeArgs)
+	const childText = "Child done: saw seed, wrote child.txt"
+	const childDone = toolCall("attempt_completion", { result: childText })
+	const parentText = "Parent done after delegation"
+	const parentDone = toolCall("attempt_completion", { result: parentText })
+	return [
+		{ message: delegate },
+		{ message: read },
+		{ message: write },
+		{ message: childDone },
+		{ message: parentDone },
+	]
+}
+
+/** Index of an attempt_completion AFTER a message, -1 when absent. */
+function findCompletionAfter(
+	messages: ChatMessage[],
+	after: ChatMessage | undefined,
+): number {
+	const toolIdx = messages.findIndex((m) => m === after)
+	for (let i = toolIdx + 1; i < messages.length; i++) {
+		if (isCompletion(messages[i])) {
+			return i
+		}
+	}
+	return -1
+}
+
+/** True when the message is an assistant attempt_completion call. */
+function isCompletion(m: ChatMessage): boolean {
+	const calls = m.role === "assistant" ? (m.tool_calls ?? []) : []
+	return calls.some((c) => c.function.name === "attempt_completion")
+}
+
+/** The child wrote its file; fail otherwise. */
+async function assertChildEdit(ws: string): Promise<void> {
+	const content = await fs.readFile(path.join(ws, "child.txt"), "utf-8")
+	assert.equal(content, "written by child")
+}
+
+/** Names of successful tool calls in a feed (child read+edit proof). */
+function childToolNames(records: EventRecord[]): string[] {
+	const done = records.filter((r) => r.type === "tool_result" && !r.isError)
+	return done.map((r) => String(r.tool ?? ""))
+}
+
+/** The feed whose records carry recursionDepth 1 (the child session). */
+function childFeedId(feeds: Map<string, EventRecord[]>): string | undefined {
+	const ids = [...feeds.keys()]
+	const atDepth = (id: string): boolean => {
+		const records = feeds.get(id) ?? []
+		return records.some((r) => r.recursionDepth === 1)
+	}
+	return ids.find(atDepth)
 }
 
 async function testRecursionDepthCapIsRecoverableToolError(): Promise<void> {
@@ -423,7 +558,7 @@ async function testMalformedChildCompletionFailsClosed(): Promise<void> {
 // ─── Runner ──────────────────────────────────────────────────────────────────
 
 const tests: Array<[string, () => Promise<void>]> = [
-	["new_task: child completes and its result flows back to the parent", testChildCompletesAndResultFlowsBack],
+	["new_task: child read+edit, parent resumes", testChildReadEditFlow],
 	["new_task: recursion depth cap refuses as a recoverable tool error (parent continues)", testRecursionDepthCapIsRecoverableToolError],
 	["new_task: budget is SHARED — child spend trips the one cap (total parent+child)", testBudgetSharedBetweenParentAndChild],
 	["new_task: called alongside another tool is refused, sibling still executes", testNewTaskMustBeCalledAlone],

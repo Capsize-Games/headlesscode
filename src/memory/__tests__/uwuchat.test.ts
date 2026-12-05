@@ -150,6 +150,37 @@ async function testTypedErrorOnNon2xx(): Promise<void> {
 	)
 }
 
+async function testNotFoundCarriesStatus(): Promise<void> {
+	const missing: typeof fetch = (async () => new Response("no route", {
+		status: 404,
+	})) as unknown as typeof fetch
+	const store = new UwUChatMemoryStore({ baseUrl: BASE, fetchImpl: missing })
+	await assert.rejects(
+		() => store.listSessions("proj"),
+		(err) => {
+			assert.ok(err instanceof UwUChatMemoryError)
+			assert.equal(err.status, 404)
+			return true
+		},
+	)
+}
+
+async function testBadJsonThrowsTypedError(): Promise<void> {
+	const garbage: typeof fetch = (async () => new Response("<html>nope", {
+		status: 200,
+		headers: { "Content-Type": "text/html" },
+	})) as unknown as typeof fetch
+	const store = new UwUChatMemoryStore({ baseUrl: BASE, fetchImpl: garbage })
+	await assert.rejects(
+		() => store.queryRecall("proj", "q"),
+		(err) => {
+			assert.ok(err instanceof UwUChatMemoryError)
+			assert.match(err.message, /invalid JSON/)
+			return true
+		},
+	)
+}
+
 // ─── Runner ──────────────────────────────────────────────────────────────────
 
 const tests: Array<[string, () => Promise<void> | void]> = [
@@ -162,6 +193,8 @@ const tests: Array<[string, () => Promise<void> | void]> = [
 	["listSessions + summarize GET URLs", testListSessionsAndSummarizeUrls],
 	["throws typed 'not implemented' without a base URL", testThrowsWithoutBaseUrl],
 	["typed UwUChatMemoryError on non-2xx", testTypedErrorOnNon2xx],
+	["404 carries status on missing route", testNotFoundCarriesStatus],
+	["malformed JSON body is a typed error", testBadJsonThrowsTypedError],
 ]
 
 runMain("uwuchat", tests)
