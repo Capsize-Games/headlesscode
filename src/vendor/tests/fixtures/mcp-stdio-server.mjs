@@ -31,4 +31,14 @@ server.registerTool("delayed_write", {
 	})
 	return { content: [{ type: "text", text: "finished" }] }
 })
+server.registerPrompt(
+	"greet",
+	{
+		description: "Greet someone by name",
+		argsSchema: { name: z.string().describe("who to greet"), style: z.string().optional().describe("greeting tone") },
+	},
+	async ({ name, style }) => ({
+		messages: [{ role: "user", content: { type: "text", text: `hello ${name ?? "friend"} (${style ?? "plain"})` } }],
+	}),
+)
 await server.connect(new StdioServerTransport())

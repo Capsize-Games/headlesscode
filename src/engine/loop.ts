@@ -148,6 +148,7 @@ export {
 import { normalizeMcpToolName } from "../vendor/zoo-code/src/utils/mcp-name.js"
 import { getMcpServerTools } from "../vendor/zoo-code/src/core/prompts/tools/native-tools/mcp_server.js"
 import { mcpResourceHandlers, mcpResourceToolsForMode } from "./mcp-resources.js"
+import { mcpPromptHandlers, mcpPromptToolsForMode } from "./mcp-prompts.js"
 import {
 	appendBatchTool,
 	appendBrowserActionTool,
@@ -1810,6 +1811,12 @@ export class HeadlessSession {
 				for (const { name, handler } of mcpResourceHandlers(mcpHub)) {
 					this.executor.register(name, handler)
 				}
+				// MCP prompts (#193): same session/hub lifecycle as the
+				// resource handlers above — discovery only, never spliced
+				// into the system prompt automatically.
+				for (const { name, handler } of mcpPromptHandlers(mcpHub)) {
+					this.executor.register(name, handler)
+				}
 			}
 		}
 		const buildPrompt = isLeanSystemPromptEnabled() ? buildLeanSystemPrompt : buildSystemPrompt
@@ -1836,7 +1843,7 @@ export class HeadlessSession {
 		// sessions don't carry a describe_image schema they'd error on).
 		let tools = this.config.tools ?? selectToolsForMode(mode, customModes)
 		const modeConfig = getModeBySlug(mode, customModes) ?? modes.find((item) => item.slug === mode) ?? modes[0]
-		if (this.config.tools === undefined) tools = [...tools, ...mcpToolsForMode(this.mcpHub, modeConfig), ...mcpResourceToolsForMode(this.mcpHub, modeConfig)]
+		if (this.config.tools === undefined) tools = [...tools, ...mcpToolsForMode(this.mcpHub, modeConfig), ...mcpResourceToolsForMode(this.mcpHub, modeConfig), ...mcpPromptToolsForMode(this.mcpHub, modeConfig)]
 		if (this.executor.has("browser_action")) {
 			tools = appendBrowserActionTool(tools)
 		}
@@ -5902,7 +5909,7 @@ export class HeadlessSession {
 		let newTools = this.config.tools ?? selectToolsForMode(modeSlug, this.customModes)
 		const targetModeConfig =
 			getModeBySlug(modeSlug, this.customModes) ?? modes.find((item) => item.slug === modeSlug) ?? modes[0]
-		if (this.config.tools === undefined) newTools = [...newTools, ...mcpToolsForMode(this.mcpHub, targetModeConfig), ...mcpResourceToolsForMode(this.mcpHub, targetModeConfig)]
+		if (this.config.tools === undefined) newTools = [...newTools, ...mcpToolsForMode(this.mcpHub, targetModeConfig), ...mcpResourceToolsForMode(this.mcpHub, targetModeConfig), ...mcpPromptToolsForMode(this.mcpHub, targetModeConfig)]
 		// Same executor.gated non-vendored appends as run() — see the comment
 		// there (T2/T3: a session never carries a schema its executor can't run).
 		if (this.executor.has("browser_action")) {

@@ -20,6 +20,18 @@ export interface McpToolLike {
 	enabledForPrompt?: boolean
 }
 
+export interface McpPromptArgumentLike {
+	name: string
+	description?: string
+	required?: boolean
+}
+
+export interface McpPromptLike {
+	name: string
+	description?: string
+	arguments?: McpPromptArgumentLike[]
+}
+
 export interface McpResourceLike {
 	uri: string
 	name: string
@@ -31,6 +43,7 @@ export interface McpServerLike {
 	name: string
 	tools?: McpToolLike[]
 	resources?: McpResourceLike[]
+	prompts?: McpPromptLike[]
 }
 
 interface StdioServerConfig {
@@ -62,6 +75,7 @@ const DEFAULT_CONFIG = resolve(homedir(), ".config/capsize-agent/mcp.json")
 const MAX_SERVERS = 12
 const MAX_TOOLS_PER_SERVER = 100
 const MAX_RESOURCES_PER_SERVER = 100
+const MAX_PROMPTS_PER_SERVER = 100
 
 function expandEnvironment(value: string): string {
 	return value.replace(/\$\{([A-Z0-9_]+)\}/g, (_match, key: string) => process.env[key] ?? "")
@@ -149,13 +163,34 @@ export class McpHub {
 				if (listed.resources.length > MAX_RESOURCES_PER_SERVER) {
 					throw new Error(`Server exposes more than ${MAX_RESOURCES_PER_SERVER} resources`)
 				}
-				resources = listed.resources.map((resource) => ({
-					uri: resource.uri,
-					name: resource.name,
-					description: resource.description,
-					mimeType: resource.mimeType,
-				}))
+			resources = listed.resources.map((resource) => ({
+				uri: resource.uri,
+				name: resource.name,
+				description: resource.description,
+				mimeType: resource.mimeType,
+			}))
+		}
+		// Prompts are capability-gated like resources: a server that never
+		// advertises the prompts capability simply exposes none, and its
+		// tools keep working. A server that DOES advertise prompts but
+		// fails to list them is treated like the tools-listing failure
+		// above — the server is unavailable.
+		let prompts: McpPromptLike[] = []
+		if (client.getServerCapabilities()?.prompts) {
+			const listed = await client.listPrompts()
+			if (listed.prompts.length > MAX_PROMPTS_PER_SERVER) {
+				throw new Error(`Server exposes more than ${MAX_PROMPTS_PER_SERVER} prompts`)
 			}
+			prompts = listed.prompts.map((prompt) => ({
+				name: prompt.name,
+				description: prompt.description,
+				arguments: prompt.arguments?.map((argument) => ({
+					name: argument.name,
+					description: argument.description,
+					required: argument.required,
+				})),
+			}))
+		}
 			this.servers.push({
 				name,
 				client,
@@ -166,6 +201,7 @@ export class McpHub {
 				})),
 				toolNames: new Set(result.tools.map((tool) => tool.name)),
 				resources,
+				prompts,
 			})
 		} catch (error) {
 			this.errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`)
@@ -297,6 +333,73 @@ export class McpHub {
 			}
 			return "[unknown resource content]"
 		}).join("\n")
+	}
+
+	/**
+	 * Live prompt listing for one CONNECTED configured server. The server
+	 * name is the allow-list: an unknown or failed server name throws
+	 * instead of reaching any other server or the network.
+	 */
+	async listPrompts(serverName: string, signal?: AbortSignal): Promise<McpPromptLike[]> {
+		const server = this.servers.find((candidate) => candidate.name === serverName)
+		if (!server) {
+			throw new Error(`MCP prompt server is unavailable: ${serverName}`)
+		}
+		if (this.closed) throw new Error("MCP connection is unavailable")
+		if (signal?.aborted) throw new Error("MCP prompt listing aborted")
+		let result
+		try {
+			if (!server.client.getServerCapabilities()?.prompts) return []
+			result = await server.client.listPrompts(undefined, signal ? { signal } : undefined)
+		} finally {
+			// Same cancellation contract as callTool: let the SDK send
+			// notifications/cancelled while the transport is still open,
+			// then close owned clients to stop a server that ignores
+			// cancellation.
+			if (signal?.aborted) await this.dispose()
+		}
+		if (result.prompts.length > MAX_PROMPTS_PER_SERVER) {
+			throw new Error(`Server exposes more than ${MAX_PROMPTS_PER_SERVER} prompts`)
+		}
+		return result.prompts.map((prompt) => ({
+			name: prompt.name,
+			description: prompt.description,
+			arguments: prompt.arguments?.map((argument) => ({
+				name: argument.name,
+				description: argument.description,
+				required: argument.required,
+			})),
+		}))
+	}
+
+	/**
+	 * Render one prompt THROUGH the named connected server. Only the named
+	 * configured server resolves it, so a prompt name cannot pull content
+	 * from any other server or host. Arguments are strings per the MCP
+	 * spec; the caller validates required args are present before calling.
+	 * Returns the rendered messages as JSON; truncation to the
+	 * model-facing bound happens in the headless prompt tools
+	 * (src/engine/mcp-prompts.ts).
+	 */
+	async getPrompt(
+		serverName: string,
+		name: string,
+		promptArgs: Record<string, string>,
+		signal?: AbortSignal,
+	): Promise<string> {
+		const server = this.servers.find((candidate) => candidate.name === serverName)
+		if (!server) {
+			throw new Error(`MCP prompt server is unavailable: ${serverName}`)
+		}
+		if (this.closed) throw new Error("MCP connection is unavailable")
+		if (signal?.aborted) throw new Error("MCP prompt get aborted")
+		let result
+		try {
+			result = await server.client.getPrompt({ name, arguments: promptArgs }, signal ? { signal } : undefined)
+		} finally {
+			if (signal?.aborted) await this.dispose()
+		}
+		return JSON.stringify(result.messages ?? [], null, 2)
 	}
 
 	async dispose(): Promise<void> {
