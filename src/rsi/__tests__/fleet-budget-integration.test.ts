@@ -8,7 +8,10 @@ import { test } from "node:test"
 import { FleetBudgetInferenceLedger } from "../fleet-budget-ledger.js"
 import { RSI_MUSE_OPENROUTER_BILLING_MODEL, RSI_MUSE_OPENROUTER_MODEL, startOpenRouterBroker } from "../inference-broker.js"
 import type { OpenRouterBrokerLimits } from "../inference-broker.js"
-import { requiredFleetTestRoot, shouldSkipFleetTest } from "../../campaigncontrol/__tests__/fleet-test-source.js"
+import {
+	requiredFleetTestRoot,
+	shouldSkipFleetTest,
+} from "../../campaigncontrol/__tests__/fleet-test-source.js"
 
 // Shared probe (#180): SKIP (exit 0) when the private Fleet source is
 // not staged; throw naming the bridge when the env root is misconfigured.
