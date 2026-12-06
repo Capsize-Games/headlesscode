@@ -6,7 +6,7 @@ import * as path from "node:path"
 
 import type { CodeIntel } from "../../codeintel/program.js"
 import type { GateRunner } from "../review-gates.js"
-import { runReviewGates } from "../review-gates.js"
+import { HARNESS_ROOT as HARNESS_CWD, runReviewGates } from "../review-gates.js"
 import { hasRealWorktreeChanges } from "../verification-gate.js"
 import { runMain } from "../../test-runner.js"
 
@@ -57,8 +57,8 @@ function stubIntel(): CodeIntel {
 }
 
 function greenRunner(calls: string[][]): GateRunner {
-	return (cmd: string, args: string[], _cwd: string, _timeout: number) => {
-		calls.push([cmd, ...args])
+	return (cmd: string, args: string[], cwd: string, _timeout: number) => {
+		calls.push([cmd, ...args, cwd])
 		return { status: 0, output: "(stubbed)" }
 	}
 }
@@ -78,15 +78,21 @@ async function writeCoveredSource(wt: string, base: string): Promise<void> {
 	await fsp.writeFile(path.join(wt, "src", `${base}.ts`), "export const v = 1\n")
 	const test = path.join(dir, `${base}.test.ts`)
 	await fsp.writeFile(test, "void 0\n")
+	await fsp.writeFile(path.join(wt, "tsconfig.json"), "{}\n")
 }
 
-function assertAllGatesRan(calls: string[][]): void {
-	assert.ok(calls.some((c) => c[1].includes("typescript/bin/tsc")))
-	assert.ok(calls.some((c) => c[1] === "scripts/run-tests.mjs"))
+function assertHarnessGatesRan(calls: string[][]): void {
+	const tscSeg = "typescript/bin/tsc"
+	assert.ok(calls.some((c) => String(c[1]).includes(tscSeg)))
+	const runner = "scripts/run-tests.mjs"
+	assert.ok(calls.some((c) => String(c[1]).endsWith(runner)))
 	const std = "scripts/check-code-standards.mjs"
-	assert.ok(calls.some((c) => c[1] === std))
+	assert.ok(calls.some((c) => String(c[1]).endsWith(std)))
 	const arch = "scripts/check-architecture.mjs"
-	assert.ok(calls.some((c) => c[2] === arch))
+	assert.ok(calls.some((c) => String(c[2]).endsWith(arch)))
+	for (const c of calls) {
+		assert.equal(c[c.length - 1], HARNESS_CWD)
+	}
 }
 
 async function changesNeedFixtureFiles(wt: string): Promise<void> {
@@ -115,7 +121,7 @@ async function coveredSourcePasses(wt: string): Promise<void> {
 	})
 	assert.equal(result.ok, true)
 	assert.equal(intelCalls, 0)
-	assertAllGatesRan(calls)
+	assertHarnessGatesRan(calls)
 }
 
 async function redGateFailsClosed(wt: string): Promise<void> {
@@ -145,6 +151,7 @@ async function uncoveredSourceFlagged(wt: string): Promise<void> {
 	await fsp.mkdir(path.join(wt, "src"), { recursive: true })
 	const file = path.join(wt, "src", "lonely.ts")
 	await fsp.writeFile(file, "export const x = 1\n")
+	await fsp.writeFile(path.join(wt, "tsconfig.json"), "{}\n")
 	const result = runReviewGates(wt, {
 		loadIntel: stubIntel,
 		run: greenRunner([]),
@@ -154,6 +161,22 @@ async function uncoveredSourceFlagged(wt: string): Promise<void> {
 	assert.ok(result.summary.includes(want))
 }
 
+async function bareJsFixtureSkipsTypeTests(wt: string): Promise<void> {
+	await fsp.mkdir(path.join(wt, "src"), { recursive: true })
+	await fsp.writeFile(path.join(wt, "src", "greet.js"), "void 0\n")
+	const calls: string[][] = []
+	const result = runReviewGates(wt, {
+		loadIntel: stubIntel,
+		run: greenRunner(calls),
+	})
+	assert.equal(result.ok, true)
+	assert.ok(result.output.includes("tsc/tests skipped: no testable"))
+	assert.ok(!calls.some((c) => String(c[1]).includes("tsc")))
+	assert.ok(!calls.some((c) => String(c[1]).endsWith("run-tests.mjs")))
+	const std = "scripts/check-code-standards.mjs"
+	assert.ok(calls.some((c) => String(c[1]).endsWith(std)))
+}
+
 const tests: Array<[string, () => Promise<void>]> = [
 	["changes track fixture files", () => withFixture(changesNeedFixtureFiles)],
 	["bookkeeping files ignored", () => withFixture(bookkeepingIsIgnored)],
@@ -161,6 +184,7 @@ const tests: Array<[string, () => Promise<void>]> = [
 	["red gate fails closed", () => withFixture(redGateFailsClosed)],
 	["docs-only skips tsc/tests", () => withFixture(docsOnlySkipsTypeTests)],
 	["uncovered sources flagged", () => withFixture(uncoveredSourceFlagged)],
+	["bare JS skips type/tests", () => withFixture(bareJsFixtureSkipsTypeTests)],
 ]
 
 runMain("review-gates", tests)

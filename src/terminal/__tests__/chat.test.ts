@@ -87,6 +87,14 @@ async function testArgsAndSlashParsing(): Promise<void> {
 	assert.throws(() => parseSlashCommand('/import claude "unfinished'), /Unclosed quote/)
 }
 
+async function testQuietSkillsFlagParsing(): Promise<void> {
+	assert.equal(parseChatArgs([], workspaceRoot).quietSkills, undefined)
+	const quiet = parseChatArgs(["--quiet-skills"], workspaceRoot)
+	assert.equal(quiet.quietSkills, true)
+	const silent = parseChatArgs(["--no-skill-warnings"], workspaceRoot)
+	assert.equal(silent.quietSkills, true)
+}
+
 async function testTurnsPersistAndResume(): Promise<void> {
 	const store = new MemoryStore()
 	const pipes = streams("first turn\nsecond turn\n")
@@ -609,6 +617,7 @@ async function testSecondInterruptForceQuitsHungTurn(): Promise<void> {
 
 async function main(): Promise<void> {
 	await testArgsAndSlashParsing()
+	await testQuietSkillsFlagParsing()
 	await testTurnsPersistAndResume()
 	await testResumeUsesSelectedWorktree()
 	await testModeValidation()
@@ -622,7 +631,7 @@ async function main(): Promise<void> {
 	await testDecisionBlockedPromptsInline()
 	await testReadlineCtrlCInPseudoTerminal()
 	await testSecondInterruptForceQuitsHungTurn()
-	console.log("All 14 terminal chat tests passed")
+	console.log("All 15 terminal chat tests passed")
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1 })

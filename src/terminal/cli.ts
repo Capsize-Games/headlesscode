@@ -58,7 +58,12 @@ export async function terminalMain(argv: string[], runtime: TerminalRuntimeOptio
 				includeProjectRoot: enabledRoots.includes(path.resolve(options.workspaceRoot, ".agents", "skills")),
 			})
 		}
-		for (const problem of registry.problems) errorOutput.write(`skills: ${sanitizeTerminalText(`${problem.path}: ${problem.message}`)}\n`)
+		for (const problem of registry.problems) {
+			if (options.quietSkills) continue
+			const line =
+				`skills: ${sanitizeTerminalText(`${problem.path}: ${problem.message}`)}\n`
+			errorOutput.write(line)
+		}
 		const frozenRegistry = registry
 		const runTurn = createChatTurnRunner({ llmClient: runtime.llmClient, skillRegistry: frozenRegistry, extraArgs: runtime.extraArgs })
 		return await chatMain(argv, {

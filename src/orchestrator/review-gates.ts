@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as path from "node:path"
 
+import { HARNESS_ROOT } from "./reviewer.js"
+export { HARNESS_ROOT } // tests assert gates resolve tools here
 import { getCodeIntelCache, type CodeIntel } from "../codeintel/program.js"
 import {
 	directTestMatch,
@@ -36,6 +38,13 @@ export interface ReviewGateDeps {
 
 const GATE_TIMEOUT_MS = 300_000
 const GATE_OUTPUT_CAP = 1500
+
+// Tier 3 tools resolve against HARNESS_ROOT, never the target
+// worktree (#200: worktree-relative node_modules paths die with
+// MODULE_NOT_FOUND on a dependency-free fixture).
+function harnessBin(...segs: string[]): string {
+	return path.join(HARNESS_ROOT, ...segs)
+}
 
 function defaultGateRunner(
 	command: string,
@@ -87,11 +96,27 @@ function truncateOutput(output: string): string {
 	return `${trimmed.slice(-GATE_OUTPUT_CAP)}\n… (truncated, tail kept)`
 }
 
-/** Changed files the type/test gates apply to: test files themselves plus
- * sources with a direct-test convention (TS/JS). Docs, config, and scripts
- * outside the convention get checkers only. */
-function gateTestableFiles(changed: string[]): string[] {
+/** Testable inputs: test files plus TS sources in a TS project.
+ * JS-only fixtures get checkers only (no tsconfig for tsc, #200). */
+function gateTestableFiles(changed: string[], wtPath: string): string[] {
+	if (!hasTsConfig(wtPath)) {
+		return changed.filter((f) => isTestFile(f))
+	}
 	return changed.filter((f) => isTestFile(f) || directTestMatch(f) !== undefined)
+}
+
+/** True when the target tree is a TS project tsc can typecheck. */
+function hasTsConfig(wtPath: string): boolean {
+	for (const name of ["tsconfig.json", "jsconfig.json"]) {
+		try {
+			if (fs.statSync(path.join(wtPath, name)).isFile()) {
+				return true
+			}
+		} catch {
+			// Missing — keep looking.
+		}
+	}
+	return false
 }
 
 function directCovered(root: string, rel: string): boolean {
@@ -132,7 +157,7 @@ interface GateContext {
 }
 
 function gatePlan(wtPath: string, deps: ReviewGateDeps): GatePlan {
-	const testable = gateTestableFiles(worktreeChangedFiles(wtPath))
+	const testable = gateTestableFiles(worktreeChangedFiles(wtPath), wtPath)
 	const needsIntel = testable.some((f) => !directCovered(wtPath, f))
 	const loadIntel = deps.loadIntel ?? (() => getCodeIntelCache(wtPath).get())
 	const intel = needsIntel ? loadIntel() : undefined
@@ -157,7 +182,7 @@ function runGate(
 ): void {
 	let result: GateCommandResult
 	try {
-		result = ctx.run(process.execPath, args, ctx.wtPath, GATE_TIMEOUT_MS)
+		result = ctx.run(process.execPath, args, HARNESS_ROOT, GATE_TIMEOUT_MS)
 	} catch (error) {
 		result = { status: 1, output: `gate runner threw: ${String(error)}` }
 	}
@@ -168,6 +193,12 @@ function runGate(
 	}
 }
 
+const TSC_BIN = harnessBin("node_modules", "typescript", "bin", "tsc")
+const RUN_TESTS = harnessBin("scripts", "run-tests.mjs")
+const CHECK_STANDARDS = harnessBin("scripts", "check-code-standards.mjs")
+const TSX_BIN = harnessBin("node_modules", "tsx", "dist", "cli.mjs")
+const CHECK_ARCH = harnessBin("scripts", "check-architecture.mjs")
+
 function runTypeAndTests(
 	plan: GatePlan,
 	ctx: GateContext,
@@ -177,18 +208,17 @@ function runTypeAndTests(
 		state.outputs.push("tsc/tests skipped: no testable files")
 		return
 	}
-	const tsc = ["node_modules/typescript/bin/tsc", "--noEmit"]
+	const tsc = [TSC_BIN, "--noEmit", "-p", HARNESS_ROOT]
 	runGate(ctx, "tsc --noEmit", tsc, state)
 	for (const test of plan.tests) {
-		const args = ["scripts/run-tests.mjs", "--filter", test]
-		runGate(ctx, `tests ${test}`, args, state)
+		runGate(ctx, `tests ${test}`, [RUN_TESTS, "--filter", test], state)
 	}
 }
 
+// Baselined runs: only NEW violations fail (#200).
 function runCheckerGates(ctx: GateContext, state: GateRun): void {
-	runGate(ctx, "check-standards", ["scripts/check-code-standards.mjs"], state)
-	runGate(ctx, "check-architecture",
-		["node_modules/tsx/dist/cli.mjs", "scripts/check-architecture.mjs"], state)
+	runGate(ctx, "check-standards", [CHECK_STANDARDS], state)
+	runGate(ctx, "check-arch", [TSX_BIN, CHECK_ARCH], state)
 }
 
 function gateSummary(plan: GatePlan, failures: string[]): string {

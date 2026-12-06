@@ -66,6 +66,55 @@ try {
 	assert.equal(await stopped, 1)
 	assert.equal(process.listenerCount("SIGTERM"), before)
 	console.log("PASS supervisor stop aborts active inference and removes terminal process handler"); count++
+	const noisy: SkillRegistry = {
+		skills: [],
+		problems: [{
+			path: "/skills/symlinked/SKILL.md",
+			message: "skill directories cannot be symlinks",
+		}],
+		get: () => undefined,
+		activate: () => undefined,
+		readReference: () => {
+			throw new Error("no skills")
+		},
+	}
+	const loud = new PassThrough()
+	let loudText = ""
+	loud.on("data", (chunk: Buffer) => { loudText += chunk.toString() })
+	assert.equal(await terminalMain(
+		["--workspace", workspace],
+		{
+			...common,
+			skillRegistry: noisy,
+			output: loud,
+			errorOutput: loud,
+			input: Readable.from(["/exit\n"]),
+		},
+	), 0)
+	assert.match(loudText, /skill directories cannot be symlinks/)
+	const hushed = new PassThrough()
+	let hushedText = ""
+	hushed.on("data", (chunk: Buffer) => { hushedText += chunk.toString() })
+	assert.equal(await terminalMain(
+		["--workspace", workspace, "--quiet-skills"],
+		{
+			...common,
+			skillRegistry: noisy,
+			output: hushed,
+			errorOutput: hushed,
+			input: Readable.from(["/exit\n"]),
+		},
+	), 0)
+	assert.doesNotMatch(hushedText, /skill directories cannot be symlinks/)
+	console.log("PASS --quiet-skills silences warnings"); count++
+	for (const command of ["chat", "skills", "sessions"]) {
+		const help = execFileSync(
+			process.execPath,
+			["--import", "tsx", "src/cli.ts", command, "--help"],
+			{ cwd: process.cwd(), env: process.env, encoding: "utf8" },
+		)
+		assert.ok(help.includes(`headlesscode ${command}`))
+	}
 	for (const command of ["chat", "skills", "sessions"]) {
 		const help = execFileSync(process.execPath, ["--import", "tsx", "src/cli.ts", command, "--help"], { cwd: process.cwd(), env: process.env, encoding: "utf8" })
 		assert.ok(help.includes(`headlesscode ${command}`))

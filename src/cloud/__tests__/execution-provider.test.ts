@@ -17,6 +17,11 @@ import {
 } from "../provider.js"
 import { runMain } from "../../test-runner.js"
 
+interface MappingCase {
+	label: string
+	run: () => void
+}
+
 async function testResolveExecutionProviderName(): Promise<void> {
 	assert.equal(resolveExecutionProviderName("docker"), "docker")
 	assert.equal(resolveExecutionProviderName("openshell"), "openshell")
@@ -27,31 +32,81 @@ async function testResolveExecutionProviderName(): Promise<void> {
 	assert.equal(resolveExecutionProviderName("bogus"), "local")
 }
 
-async function testCreateCloudProviderMapping(): Promise<void> {
-	const docker = createCloudProvider("docker", {
-		docker: {
-			run: () => ({ exitCode: 0, output: "" }),
-			listContainers: () => [],
+function dockerMappingCase(): MappingCase {
+	return {
+		label: "docker is mapped",
+		run: () => {
+			const docker = createCloudProvider("docker", {
+				docker: {
+					run: () => ({ exitCode: 0, output: "" }),
+					listContainers: () => [],
+				},
+			})
+			assert.ok(
+				docker instanceof DockerSessionProvider,
+				"docker is mapped",
+			)
+			assert.equal(docker.name, "docker")
 		},
-	})
-	assert.ok(docker instanceof DockerSessionProvider, "docker is mapped")
-	assert.equal(docker.name, "docker")
+	}
+}
 
-	const local = createCloudProvider("local", { local: { dryRun: true } })
-	assert.ok(local instanceof LocalProcessProvider, "local is kept")
-	assert.equal(local.name, "local")
+function localMappingCase(): MappingCase {
+	return {
+		label: "local is kept",
+		run: () => {
+			const local = createCloudProvider(
+				"local",
+				{ local: { dryRun: true } },
+			)
+			assert.ok(
+				local instanceof LocalProcessProvider,
+				"local is kept",
+			)
+			assert.equal(local.name, "local")
+		},
+	}
+}
 
-	// The default (no options) also maps without touching the environment.
-	assert.ok(createCloudProvider("docker") instanceof DockerSessionProvider)
-	assert.ok(createCloudProvider("local") instanceof LocalProcessProvider)
+function defaultMappingCase(): MappingCase {
+	return {
+		label: "defaults map without the environment",
+		run: () => {
+			const docker = createCloudProvider("docker")
+			assert.ok(
+				docker instanceof DockerSessionProvider,
+				"docker default maps",
+			)
+			const local = createCloudProvider("local")
+			assert.ok(
+				local instanceof LocalProcessProvider,
+				"local default maps",
+			)
+		},
+	}
+}
 
-	// openshell keeps its own construction path — the factory refuses rather
-	// than silently dropping OpenShellSessionProviderOptions.
-	assert.throws(
-		() => createCloudProvider("openshell"),
-		/openshell-provider\.ts/,
-		"openshell routes to its own provider path",
-	)
+function openshellMappingCase(): MappingCase {
+	return {
+		label: "openshell refuses its own path",
+		run: () => {
+			assert.throws(
+				() => createCloudProvider("openshell"),
+				/openshell-provider\.ts/,
+				"openshell routes to its own path",
+			)
+		},
+	}
+}
+
+async function testCreateCloudProviderMapping(): Promise<void> {
+	const entries = [
+		dockerMappingCase(),
+		localMappingCase(),
+		defaultMappingCase(),
+		openshellMappingCase(),
+	]
+	for (const entry of entries) entry.run()
 }
 
 async function testDockerPreflightHealthy(): Promise<void> {
