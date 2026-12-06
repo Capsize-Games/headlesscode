@@ -1,3 +1,19 @@
+# headlesscode v1.9.21
+
+- Security & audit remediation (#206–#214, PR #215):
+  - Enforced loopback Host/Origin checks, default-deny bearer auth on `/api/*` and
+    `mcp-serve --http`, bounded JSON body size limits (`MAX_BODY_BYTES`), and strict
+    workspace root allowlists for `/api/tool/execute`.
+  - Validated `sessionId` / `taskId` against path traversal in checkpoint and event
+    routes and rejected unsafe `checkpointDir` locations inside the workspace.
+  - Hardened shell/worktree scripts against argument/path/JSON injection, routed
+    GitHub App push tokens through `GIT_ASKPASS` instead of CLI args or `.git/config`,
+    escaped HTML/SVG dashboard and codemap templates against XSS, removed hardcoded
+    local dashboard UI paths, and forwarded `evidenceRequiredCompletion`, `tools`,
+    and `skillRegistry` across `new_task` child sessions.
+- Code-standards & architecture cleanup: 0 NEW check-standards / check-architecture
+  findings (`npm test`: all 347 test files passed).
+
 # headlesscode v1.9.20
 
 - Operator resume flag (#201, PR #205): `orchestrate --retry-failed / --retry-group`
