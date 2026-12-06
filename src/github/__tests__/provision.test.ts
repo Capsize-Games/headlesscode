@@ -16,7 +16,12 @@ import * as fsP from "node:fs/promises"
 import * as os from "node:os"
 import * as path from "node:path"
 
-import { provisionRepo, readOriginUrl } from "../provision.js"
+import {
+	ProvisionError,
+	provisionRepo,
+	readOriginUrl,
+	redactGitHubTokens,
+} from "../provision.js"
 import { runMain } from "../../test-runner.js"
 
 /** The token used for clones in these tests (fake — never a real one). */
@@ -75,12 +80,19 @@ async function testRealCloneWithTokenUrlAndNoLeak(): Promise<void> {
 		const wrapperDir = path.join(tmp, "gitbin")
 		fs.mkdirSync(wrapperDir)
 		const wrapper = path.join(wrapperDir, "git")
-		const insteadOfArg = `url.${path.join(tmp, "git-remotes")}/.insteadOf=https://x-access-token:${FAKE_TOKEN}@github.com/`
+		const argvLog = path.join(tmp, "git-argv.log")
+		const envLog = path.join(tmp, "git-env.log")
+		const remoteDir = path.join(tmp, "git-remotes")
+		const insteadOfArg = `url.${remoteDir}/.insteadOf=https://github.com/`
 		fs.writeFileSync(
 			wrapper,
 			`#!/usr/bin/env bash\n` +
+				`printf '%s\\n' "$*" >> "${argvLog}"\n` +
+				`printf '%s=%s\\n' "$GIT_CONFIG_KEY_0" ` +
+				`"$GIT_CONFIG_VALUE_0" >> "${envLog}"\n` +
 				`if [[ "$*" == *clone* ]]; then\n` +
-				`  exec /usr/bin/git -c "${insteadOfArg}" -c credential.helper= "$@"\n` +
+				`  exec /usr/bin/git -c "${insteadOfArg}" ` +
+				`-c credential.helper= "$@"\n` +
 				`fi\n` +
 				`exec /usr/bin/git "$@"\n`,
 		)
@@ -97,6 +109,17 @@ async function testRealCloneWithTokenUrlAndNoLeak(): Promise<void> {
 		})
 
 		assert.equal(local, target)
+		const loggedArgv = fs.readFileSync(argvLog, "utf-8")
+		assert.ok(!loggedArgv.includes(FAKE_TOKEN), "no token in argv")
+		assert.ok(!loggedArgv.includes("x-access-token:"), "no token url")
+		const loggedEnv = fs.readFileSync(envLog, "utf-8")
+		const expectedHdr = "http.https://github.com/.extraheader="
+		assert.ok(loggedEnv.includes(expectedHdr), "extraheader env set")
+		const badMsg = `https://x-access-token:${FAKE_TOKEN}@github.com`
+		assert.match(redactGitHubTokens(badMsg, FAKE_TOKEN), /\[REDACTED\]/)
+		const redacted = redactGitHubTokens(`err ${FAKE_TOKEN}`, FAKE_TOKEN)
+		assert.ok(!redacted.includes(FAKE_TOKEN))
+		assert.ok(ProvisionError !== undefined)
 		// The clone actually happened and has content.
 		const readme = fs.readFileSync(path.join(target, "README.md"), "utf-8")
 		assert.ok(readme.includes("secret-repo"), "the clone contains the fixture repo's content")

@@ -91,6 +91,7 @@
  * so it must never be gated *less* strictly than the session routes.
  */
 
+import * as crypto from "node:crypto"
 import * as fsp from "node:fs/promises"
 import * as http from "node:http"
 import * as path from "node:path"
@@ -125,7 +126,12 @@ import { readCostHistory, readSessionCostHistory } from "../orchestrator/cost-hi
 import { listProjectEntries } from "../project-store.js"
 import { listWorkspaceDir, readWorkspaceFile } from "./files.js"
 import { parseStopGraceOverride, stopSession } from "./session-stop.js"
-import { executeTool, type ToolExecuteRequest } from "./tool-exec.js"
+import { isSafeSessionId } from "../engine/events.js"
+import {
+	executeTool,
+	isDashboardWorkspaceAllowed,
+	type ToolExecuteRequest,
+} from "./tool-exec.js"
 import {
 	loadPermissionsFile,
 	parsePermissionsFileBody,
@@ -218,8 +224,138 @@ export function warnControlPlaneAuth(options: { token?: string }): void {
 	)
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"])
+
+interface StatusError extends Error {
+	statusCode?: number
+}
+
+function httpStatusError(statusCode: number, message: string): Error {
+	const err = new Error(message) as StatusError
+	err.statusCode = statusCode
+	return err
+}
+
+function errorStatusCode(error: unknown): number {
+	if (error instanceof Error) {
+		const code = (error as StatusError).statusCode
+		if (typeof code === "number") return code
+	}
+	return 500
+}
+
+function sendJsonError(
+	res: http.ServerResponse,
+	code: number,
+	error: string,
+): void {
+	res
+		.writeHead(code, { "content-type": "application/json; charset=utf-8" })
+		.end(JSON.stringify({ error }))
+}
+
+function sendError(res: http.ServerResponse, error: unknown): void {
+	const msg = error instanceof Error ? error.message : String(error)
+	sendJsonError(res, errorStatusCode(error), msg)
+}
+
+async function parseJsonObjectBody(
+	req: http.IncomingMessage,
+	res: http.ServerResponse,
+): Promise<{ ok: true; body: unknown } | { ok: false }> {
+	const raw = await readJsonBody(req)
+	try {
+		return { ok: true, body: JSON.parse(raw || "{}") }
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err)
+		sendJsonError(res, 400, `invalid JSON body: ${msg}`)
+		return { ok: false }
+	}
+}
+
+async function resolveSessionTarget(
+	url: URL, options: DashboardServerOptions,
+	res: http.ServerResponse, sessionId: string,
+): Promise<{ source: string; worktreeRoot: string } | null> {
+	if (rejectInvalidSession(res, sessionId)) return null
+	const repo = url.searchParams.get("repo") || options.repo
+	if (!repo) {
+		const m = "missing repo — pass ?repo=<path> or start the dashboard"
+		sendJsonError(res, 400, `${m} with --repo`)
+		return null
+	}
+	const found = await findSessionEventsFile(repo, sessionId)
+	if (!found) {
+		sendJsonError(res, 404, `no session ${sessionId} found under ${repo}`)
+		return null
+	}
+	const root = found.source === "."
+		? path.resolve(repo) : path.resolve(repo, found.source)
+	return { source: found.source, worktreeRoot: root }
+}
+
+async function saveConfigFile(
+	res: http.ServerResponse, file: string, content: string,
+): Promise<void> {
+	await fsp.mkdir(path.dirname(file), { recursive: true })
+	await fsp.writeFile(file, content, "utf-8")
+	res
+		.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+		.end(JSON.stringify({ ok: true, path: file }))
+}
+
+function isAllowedHost(
+	hostHeader: string | undefined,
+	port: number,
+): boolean {
+	if (!hostHeader) return false
+	try {
+		const parsed = new URL(`http://${hostHeader}`)
+		return (
+			LOOPBACK_HOSTS.has(parsed.hostname) &&
+			parsed.username === "" &&
+			parsed.password === "" &&
+			parsed.port === String(port)
+		)
+	} catch {
+		return false
+	}
+}
+
+function isAllowedOrigin(origin: string | undefined, port: number): boolean {
+	if (origin === undefined) return true
+	try {
+		const p = new URL(origin)
+		return (
+			p.protocol === "http:" && LOOPBACK_HOSTS.has(p.hostname) &&
+			p.port === String(port) && !p.username && !p.password &&
+			p.pathname === "/" && !p.search && !p.hash
+		)
+	} catch {
+		return false
+	}
+}
+
+function tokensMatch(actual: string, expected: string): boolean {
+	const a = Buffer.from(actual, "utf8")
+	const b = Buffer.from(expected, "utf8")
+	return a.length === b.length && crypto.timingSafeEqual(a, b)
+}
+
+function rejectInvalidSession(
+	res: http.ServerResponse,
+	id: string,
+): boolean {
+	if (isSafeSessionId(id)) return false
+	res
+		.writeHead(400, { "content-type": "application/json; charset=utf-8" })
+		.end(JSON.stringify({ error: `invalid session id: ${id}` }))
+	return true
+}
+
 /** Start the dashboard HTTP server. Resolves once it's listening. */
 export function startDashboardServer(options: DashboardServerOptions): Promise<http.Server> {
+	let boundPort = options.port
 	const server = http.createServer((req, res) => {
 		// .catch (issue #82): handleRequest is fire-and-forget from this
 		// callback's perspective (http.createServer's handler isn't awaited),
@@ -227,7 +363,7 @@ export function startDashboardServer(options: DashboardServerOptions): Promise<h
 		// Node 15+ if any route ever threw instead of writing a response.
 		// Fall back to a bare 500 — best-effort, since the response may
 		// already be (partially) written by the time a route fails.
-		void handleRequest(req, res, options).catch((error) => {
+		void handleRequest(req, res, options, boundPort).catch((error) => {
 			if (!res.headersSent) {
 				res.writeHead(500, { "content-type": "application/json; charset=utf-8" }).end(
 					JSON.stringify({ error: `internal error: ${error instanceof Error ? error.message : String(error)}` }),
@@ -241,6 +377,8 @@ export function startDashboardServer(options: DashboardServerOptions): Promise<h
 	return new Promise((resolve, reject) => {
 		server.once("error", reject)
 		server.listen(options.port, "127.0.0.1", () => {
+			const addr = server.address()
+			if (addr && typeof addr === "object") boundPort = addr.port
 			server.removeListener("error", reject)
 			warnControlPlaneAuth(options)
 			resolve(server)
@@ -252,51 +390,32 @@ async function handleRequest(
 	req: http.IncomingMessage,
 	res: http.ServerResponse,
 	options: DashboardServerOptions,
+	port = options.port,
 ): Promise<void> {
-	const url = new URL(req.url ?? "/", "http://127.0.0.1")
+	if (!isAllowedHost(req.headers.host, port)) {
+		res
+			.writeHead(403, { "content-type": "application/json; charset=utf-8" })
+			.end(JSON.stringify({ error: "host is not allowed" }))
+		return
+	}
+	if (!isAllowedOrigin(req.headers.origin, port)) {
+		res
+			.writeHead(403, { "content-type": "application/json; charset=utf-8" })
+			.end(JSON.stringify({ error: "origin is not allowed" }))
+		return
+	}
+	const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`)
 
-	// Optional control-plane token (HEADLESSCODE_DASHBOARD_TOKEN — see
-	// DashboardServerOptions.token). When configured, every state-changing
-	// POST requires the bearer header: /api/session/* (start/pause/resume/
-	// stop/answer), the destructive POST /api/checkpoints/restore (reverts real
-	// workspace files — never gated looser than the session routes), and
-	// POST /api/settings/permissions (a weakened permissions file is more
-	// consequential than starting a session — same gate).
-	//
-	// SEC-7: the same token ALSO gates the GET routes that read workspace
-	// files or project data (file browser, checkpoints, codemap, cost
-	// history, project listing). Without this, any page open in the
-	// operator's browser — including a malicious one, via DNS-rebinding or
-	// simple localhost-CSRF (`fetch("http://127.0.0.1:4390/api/files/content?...")`
-	// from an unrelated origin) — could read `.env` and other workspace
-	// files with zero auth, since GETs carry no CSRF protection by default
-	// and the dashboard binds 127.0.0.1 only (reachable by anything running
-	// on the same machine, including browser tabs). Unset token = no auth,
-	// exactly today's behavior — this is opt-in defense in depth, not a
-	// guarantee (see SECURITY.md's "Known limitations").
-	const tokenGatedGetPrefixes = [
-		"/api/files",
-		"/api/checkpoints",
-		"/api/codemap",
-		"/api/cost-history",
-		"/api/projects",
-	]
-	const isTokenGatedGet =
-		req.method === "GET" && tokenGatedGetPrefixes.some((p) => url.pathname === p || url.pathname.startsWith(`${p}/`))
-	if (
-		options.token &&
-		((req.method === "POST" &&
-			(url.pathname.startsWith("/api/session/") ||
-				url.pathname === "/api/checkpoints/restore" ||
-				url.pathname === "/api/settings/permissions" ||
-				url.pathname === "/api/tool/execute")) ||
-			isTokenGatedGet)
-	) {
+	if (options.token && url.pathname.startsWith("/api/")) {
 		const auth = req.headers.authorization ?? ""
 		const expected = `Bearer ${options.token}`
-		if (auth !== expected) {
-			res.writeHead(401, { "content-type": "application/json; charset=utf-8" }).end(
-				JSON.stringify({ error: "unauthorized — set Authorization: Bearer <token>" }),
+		if (!tokensMatch(auth, expected)) {
+			res.writeHead(401, {
+				"content-type": "application/json; charset=utf-8",
+			}).end(
+				JSON.stringify({
+					error: "unauthorized — set Authorization: Bearer <token>",
+				}),
 			)
 			return
 		}
@@ -306,6 +425,7 @@ async function handleRequest(
 	const eventsMatch = /^\/api\/session\/([^/]+)\/events$/.exec(url.pathname)
 	if (eventsMatch && req.method === "GET") {
 		const sessionId = decodeURIComponent(eventsMatch[1])
+		if (rejectInvalidSession(res, sessionId)) return
 		const repo = url.searchParams.get("repo") || options.repo
 		if (!repo) {
 			res.writeHead(400, { "content-type": "application/json; charset=utf-8" }).end(
@@ -345,6 +465,7 @@ async function handleRequest(
 	}
 	if (pauseMatch && req.method === "POST") {
 		const sessionId = decodeURIComponent(pauseMatch[1])
+		if (rejectInvalidSession(res, sessionId)) return
 		const action = pauseMatch[2]
 		const repo = url.searchParams.get("repo") || options.repo
 		if (!repo) {
@@ -394,6 +515,7 @@ async function handleRequest(
 	}
 	if (stopMatch && req.method === "POST") {
 		const sessionId = decodeURIComponent(stopMatch[1])
+		if (rejectInvalidSession(res, sessionId)) return
 		const repo = url.searchParams.get("repo") || options.repo
 		if (!repo) {
 			res.writeHead(400, { "content-type": "application/json; charset=utf-8" }).end(
@@ -453,10 +575,7 @@ async function handleRequest(
 				}),
 			)
 		} catch (error) {
-			const detail = error instanceof Error ? error.message : String(error)
-			res.writeHead(500, { "content-type": "application/json; charset=utf-8" }).end(
-				JSON.stringify({ error: detail }),
-			)
+			sendError(res, error)
 		}
 		return
 	}
@@ -481,16 +600,9 @@ async function handleRequest(
 			return
 		}
 		try {
-			const raw = await readJsonBody(req)
-			let body: unknown
-			try {
-				body = JSON.parse(raw || "{}")
-			} catch (err) {
-				res
-					.writeHead(400, { "content-type": "application/json; charset=utf-8" })
-					.end(JSON.stringify({ error: `invalid JSON body: ${err instanceof Error ? err.message : String(err)}` }))
-				return
-			}
+			const parsed = await parseJsonObjectBody(req, res)
+			if (!parsed.ok) return
+			const body = parsed.body
 			const repo = (body as { repo?: string }).repo?.trim()
 			if (!repo) {
 				res
@@ -509,12 +621,11 @@ async function handleRequest(
 				return
 			}
 			const scope = typeof sessionId === "string" ? sessionId.trim() || undefined : undefined
+			if (scope !== undefined && rejectInvalidSession(res, scope)) return
 			const workspace = ensureWorktree(options.worktreeRoot, repo, scope)
 			res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify({ workspace }))
 		} catch (error) {
-			res
-				.writeHead(500, { "content-type": "application/json; charset=utf-8" })
-				.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+			sendError(res, error)
 		}
 		return
 	}
@@ -535,16 +646,9 @@ async function handleRequest(
 	}
 	if (url.pathname === "/api/session/start" && req.method === "POST") {
 		try {
-			const raw = await readJsonBody(req)
-			let body: unknown
-			try {
-				body = JSON.parse(raw || "{}")
-			} catch (err) {
-				res
-					.writeHead(400, { "content-type": "application/json; charset=utf-8" })
-					.end(JSON.stringify({ error: `invalid JSON body: ${err instanceof Error ? err.message : String(err)}` }))
-				return
-			}
+			const parsed = await parseJsonObjectBody(req, res)
+			if (!parsed.ok) return
+			const body = parsed.body
 			const validationError = validateSessionStartBody(body)
 			if (validationError) {
 				res
@@ -618,15 +722,16 @@ async function handleRequest(
 				// Re-check under the lock: a concurrent request may have
 				// recorded this key while we were acquiring.
 				if (idempotencyKey) {
-					const replay = replayIdempotentStart(repo, idempotencyKey, start.task, payloadMode)
+					const replay = replayIdempotentStart(
+						repo, idempotencyKey, start.task, payloadMode,
+					)
 					if (replay.conflict) {
-						res
-							.writeHead(409, { "content-type": "application/json; charset=utf-8" })
-							.end(
-								JSON.stringify({
-									error: `idempotencyKey '${idempotencyKey}' was already used with a different task/mode/repo — use a fresh key`,
-								}),
-							)
+						sendJsonError(
+							res,
+							409,
+							`idempotencyKey '${idempotencyKey}' was already used with a ` +
+								"different task/mode/repo — use a fresh key",
+						)
 						return
 					}
 					if (replay.entry) {
@@ -667,9 +772,7 @@ async function handleRequest(
 				}
 			}
 		} catch (error) {
-			res
-				.writeHead(500, { "content-type": "application/json; charset=utf-8" })
-				.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+			sendError(res, error)
 		}
 		return
 	}
@@ -700,12 +803,31 @@ async function handleRequest(
 				return
 			}
 			const request = body as ToolExecuteRequest
+			const ws = typeof request?.workspace === "string"
+				? request.workspace.trim()
+				: ""
+			if (
+				ws !== "" &&
+				!isDashboardWorkspaceAllowed(ws, options.repo, options.worktreeRoot)
+			) {
+				res
+					.writeHead(403, {
+						"content-type": "application/json; charset=utf-8",
+					})
+					.end(
+						JSON.stringify({
+							ok: false,
+							isError: true,
+							error: "workspace is not registered or allowed",
+							content: "workspace is not registered or allowed",
+						}),
+					)
+				return
+			}
 			const result = await executeTool(request)
 			res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(JSON.stringify(result))
 		} catch (error) {
-			res
-				.writeHead(500, { "content-type": "application/json; charset=utf-8" })
-				.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+			sendError(res, error)
 		}
 		return
 	}
@@ -722,31 +844,12 @@ async function handleRequest(
 	}
 	if (answerMatch && req.method === "POST") {
 		const sessionId = decodeURIComponent(answerMatch[1])
-		const repo = url.searchParams.get("repo") || options.repo
-		if (!repo) {
-			res.writeHead(400, { "content-type": "application/json; charset=utf-8" }).end(
-				JSON.stringify({ error: "missing repo — pass ?repo=<path> or start the dashboard with --repo" }),
-			)
-			return
-		}
 		try {
-			const found = await findSessionEventsFile(repo, sessionId)
-			if (!found) {
-				res.writeHead(404, { "content-type": "application/json; charset=utf-8" }).end(
-					JSON.stringify({ error: `no session ${sessionId} found under ${repo}` }),
-				)
-				return
-			}
-			const raw = await readJsonBody(req)
-			let body: unknown
-			try {
-				body = JSON.parse(raw || "{}")
-			} catch (err) {
-				res
-					.writeHead(400, { "content-type": "application/json; charset=utf-8" })
-					.end(JSON.stringify({ error: `invalid JSON body: ${err instanceof Error ? err.message : String(err)}` }))
-				return
-			}
+			const target = await resolveSessionTarget(url, options, res, sessionId)
+			if (!target) return
+			const parsed = await parseJsonObjectBody(req, res)
+			if (!parsed.ok) return
+			const body = parsed.body
 			const answer = (body as { answer?: unknown })?.answer
 			if (typeof answer !== "string" || answer.trim() === "") {
 				res
@@ -756,15 +859,12 @@ async function handleRequest(
 			}
 			// The marker lives in the worktree that owns the session's events
 			// feed (same resolution pause/resume uses above).
-			const worktreeRoot = found.source === "." ? path.resolve(repo) : path.resolve(repo, found.source)
-			await answerSessionDecision(worktreeRoot, answer.trim())
+			await answerSessionDecision(target.worktreeRoot, answer.trim())
 			res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(
-				JSON.stringify({ sessionId, ok: true, worktree: found.source }),
+				JSON.stringify({ sessionId, ok: true, worktree: target.source }),
 			)
 		} catch (error) {
-			res
-				.writeHead(500, { "content-type": "application/json; charset=utf-8" })
-				.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+			sendError(res, error)
 		}
 		return
 	}
@@ -788,31 +888,12 @@ async function handleRequest(
 	}
 	if (messageMatch && req.method === "POST") {
 		const sessionId = decodeURIComponent(messageMatch[1])
-		const repo = url.searchParams.get("repo") || options.repo
-		if (!repo) {
-			res.writeHead(400, { "content-type": "application/json; charset=utf-8" }).end(
-				JSON.stringify({ error: "missing repo — pass ?repo=<path> or start the dashboard with --repo" }),
-			)
-			return
-		}
 		try {
-			const found = await findSessionEventsFile(repo, sessionId)
-			if (!found) {
-				res.writeHead(404, { "content-type": "application/json; charset=utf-8" }).end(
-					JSON.stringify({ error: `no session ${sessionId} found under ${repo}` }),
-				)
-				return
-			}
-			const raw = await readJsonBody(req)
-			let body: unknown
-			try {
-				body = JSON.parse(raw || "{}")
-			} catch (err) {
-				res
-					.writeHead(400, { "content-type": "application/json; charset=utf-8" })
-					.end(JSON.stringify({ error: `invalid JSON body: ${err instanceof Error ? err.message : String(err)}` }))
-				return
-			}
+			const target = await resolveSessionTarget(url, options, res, sessionId)
+			if (!target) return
+			const parsed = await parseJsonObjectBody(req, res)
+			if (!parsed.ok) return
+			const body = parsed.body
 			const text = (body as { text?: unknown })?.text
 			if (typeof text !== "string" || text.trim() === "") {
 				res
@@ -822,15 +903,12 @@ async function handleRequest(
 			}
 			// The marker lives in the worktree that owns the session's events
 			// feed (same resolution pause/resume/answer use above).
-			const worktreeRoot = found.source === "." ? path.resolve(repo) : path.resolve(repo, found.source)
-			await injectSessionMessage(worktreeRoot, text.trim())
+			await injectSessionMessage(target.worktreeRoot, text.trim())
 			res.writeHead(200, { "content-type": "application/json; charset=utf-8" }).end(
-				JSON.stringify({ sessionId, ok: true, worktree: found.source }),
+				JSON.stringify({ sessionId, ok: true, worktree: target.source }),
 			)
 		} catch (error) {
-			res
-				.writeHead(500, { "content-type": "application/json; charset=utf-8" })
-				.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+			sendError(res, error)
 		}
 		return
 	}
@@ -885,15 +963,10 @@ async function handleRequest(
 					return
 				}
 				const file = modeModelsFilePath(repo)
-				await fsp.mkdir(path.dirname(file), { recursive: true })
-				await fsp.writeFile(file, stringifyModeModelsFile(body as ModeModelsFile), "utf-8")
-				res
-					.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-					.end(JSON.stringify({ ok: true, path: file }))
+				const serialized = stringifyModeModelsFile(body as ModeModelsFile)
+				await saveConfigFile(res, file, serialized)
 			} catch (error) {
-				res
-					.writeHead(500, { "content-type": "application/json; charset=utf-8" })
-					.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+				sendError(res, error)
 			}
 			return
 		}
@@ -918,6 +991,7 @@ async function handleRequest(
 			)
 			return
 		}
+		if (rejectInvalidSession(res, session)) return
 		const routeOptions = { workspaceRoot: repo, sessionId: session, checkpointDir: options.checkpointDir }
 		try {
 			if (url.pathname === "/api/checkpoints") {
@@ -992,6 +1066,7 @@ async function handleRequest(
 			)
 			return
 		}
+		if (rejectInvalidSession(res, session)) return
 		try {
 			const raw = await readJsonBody(req)
 			let body: unknown
@@ -1018,9 +1093,7 @@ async function handleRequest(
 				JSON.stringify({ ok: true, restored: hash.trim() }),
 			)
 		} catch (error) {
-			res
-				.writeHead(500, { "content-type": "application/json; charset=utf-8" })
-				.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+			sendError(res, error)
 		}
 		return
 	}
@@ -1116,15 +1189,9 @@ async function handleRequest(
 					return
 				}
 				const file = permissionsFilePath(repo)
-				await fsp.mkdir(path.dirname(file), { recursive: true })
-				await fsp.writeFile(file, stringifyPermissionsFile(parsed), "utf-8")
-				res
-					.writeHead(200, { "content-type": "application/json; charset=utf-8" })
-					.end(JSON.stringify({ ok: true, path: file }))
+				await saveConfigFile(res, file, stringifyPermissionsFile(parsed))
 			} catch (error) {
-				res
-					.writeHead(500, { "content-type": "application/json; charset=utf-8" })
-					.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+				sendError(res, error)
 			}
 			return
 		}
@@ -1333,12 +1400,20 @@ async function handleRequest(
 
 /** Read a request body as text (bounded — settings payloads are tiny). */
 async function readJsonBody(req: http.IncomingMessage): Promise<string> {
+	const rawType = req.headers["content-type"]
+	const ct = rawType?.split(";", 1)[0]?.trim().toLowerCase()
+	if (ct !== "application/json") {
+		throw httpStatusError(403, "Content-Type: application/json is required")
+	}
 	const chunks: Buffer[] = []
+	let totalBytes = 0
 	for await (const chunk of req) {
-		chunks.push(chunk as Buffer)
-		if (chunks.reduce((n, c) => n + c.length, 0) > 1_000_000) {
-			throw new Error("request body too large (limit 1MB)")
+		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+		totalBytes += buf.length
+		if (totalBytes > 1_000_000) {
+			throw httpStatusError(413, "request body too large (limit 1MB)")
 		}
+		chunks.push(buf)
 	}
 	return Buffer.concat(chunks).toString("utf-8")
 }

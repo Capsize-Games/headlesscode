@@ -453,9 +453,14 @@ async function testTokenGatesControlPlanePosts(): Promise<void> {
 			await sleep(300)
 			await fs.access(fake.marker)
 
-			// GETs are unaffected (read-only stays open).
+			// All /api/* routes are gated when token is set.
 			const getEvents = await fetch(base + "/api/session/nope/events")
-			assert.equal(getEvents.status, 200)
+			assert.equal(getEvents.status, 401)
+			const getEventsAuthed = await fetch(
+				base + "/api/session/nope/events",
+				{ headers: { authorization: "Bearer sekret" } },
+			)
+			assert.equal(getEventsAuthed.status, 200)
 		} finally {
 			server.close()
 		}

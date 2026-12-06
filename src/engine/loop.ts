@@ -1843,7 +1843,14 @@ export class HeadlessSession {
 		// sessions don't carry a describe_image schema they'd error on).
 		let tools = this.config.tools ?? selectToolsForMode(mode, customModes)
 		const modeConfig = getModeBySlug(mode, customModes) ?? modes.find((item) => item.slug === mode) ?? modes[0]
-		if (this.config.tools === undefined) tools = [...tools, ...mcpToolsForMode(this.mcpHub, modeConfig), ...mcpResourceToolsForMode(this.mcpHub, modeConfig), ...mcpPromptToolsForMode(this.mcpHub, modeConfig)]
+		if (this.config.tools === undefined) {
+			tools = [
+				...tools,
+				...mcpToolsForMode(this.mcpHub, modeConfig),
+				...mcpResourceToolsForMode(this.mcpHub, modeConfig),
+				...mcpPromptToolsForMode(this.mcpHub, modeConfig),
+			]
+		}
 		if (this.executor.has("browser_action")) {
 			tools = appendBrowserActionTool(tools)
 		}
@@ -5619,6 +5626,18 @@ export class HeadlessSession {
 		return { content: boundedExtensionJson({ extension: identity, result }), isError: false, extension: identity }
 	}
 
+	private intersectChildTools(mode: string): ChatTool[] | undefined {
+		if (this.config.tools === undefined) {
+			return undefined
+		}
+		const allowed = new Set(
+			this.config.tools.map((t) => t.function.name),
+		)
+		return selectToolsForMode(mode, this.customModes).filter((t) =>
+			allowed.has(t.function.name),
+		)
+	}
+
 	private async handleNewTask(args: Record<string, unknown>): Promise<ToolResult> {
 		const mode = typeof args.mode === "string" ? args.mode.trim() : ""
 		const message = typeof args.message === "string" ? args.message.trim() : ""
@@ -5713,6 +5732,9 @@ export class HeadlessSession {
 			requireExplicitCompletion: this.config.requireExplicitCompletion,
 			patchLocalToolSchemas: this.config.patchLocalToolSchemas,
 			verifyBeforeCompletion: this.config.verifyBeforeCompletion,
+			evidenceRequiredCompletion: this.config.evidenceRequiredCompletion,
+			skillRegistry: this.skillRegistry,
+			tools: this.intersectChildTools(mode),
 			guardLargeOverwrites: this.config.guardLargeOverwrites,
 			disableReadFileCache: this.config.disableReadFileCache,
 			llmClient: this.llmClient,
@@ -5909,7 +5931,14 @@ export class HeadlessSession {
 		let newTools = this.config.tools ?? selectToolsForMode(modeSlug, this.customModes)
 		const targetModeConfig =
 			getModeBySlug(modeSlug, this.customModes) ?? modes.find((item) => item.slug === modeSlug) ?? modes[0]
-		if (this.config.tools === undefined) newTools = [...newTools, ...mcpToolsForMode(this.mcpHub, targetModeConfig), ...mcpResourceToolsForMode(this.mcpHub, targetModeConfig), ...mcpPromptToolsForMode(this.mcpHub, targetModeConfig)]
+		if (this.config.tools === undefined) {
+			newTools = [
+				...newTools,
+				...mcpToolsForMode(this.mcpHub, targetModeConfig),
+				...mcpResourceToolsForMode(this.mcpHub, targetModeConfig),
+				...mcpPromptToolsForMode(this.mcpHub, targetModeConfig),
+			]
+		}
 		// Same executor.gated non-vendored appends as run() — see the comment
 		// there (T2/T3: a session never carries a schema its executor can't run).
 		if (this.executor.has("browser_action")) {

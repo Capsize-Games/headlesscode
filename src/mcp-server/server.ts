@@ -1,25 +1,27 @@
 /**
- * MCP server wiring for `headlesscode mcp-serve`: registers the
- * read-only native tools (see tools.ts) on the SDK McpServer and
- * connects a stdio or streamable-HTTP transport. HTTP binds loopback
- * only; the shared-daemon deployment lives in the hq agent-platform
- * (capsize-mcp-daemons, port 8335).
+ * MCP server wiring for `headlesscode mcp-serve` (stdio and 127.0.0.1 HTTP).
+ * Shared-daemon deployment lives in hq agent-platform (port 8335).
  */
-import { createServer } from "node:http"
-
+import * as crypto from "node:crypto"
+import {
+	createServer, type IncomingMessage, type Server, type ServerResponse,
+} from "node:http"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import { z } from "zod"
-
 import {
 	assertAllowedWorkspace, codesearchLexicalTool, codemapModuleTool,
 	codemapSummaryTool, memoryFactsTool, memoryRecallTool,
 } from "./tools.js"
 
+export const MAX_BODY_BYTES = 1_048_576
+const MCP_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"])
+
 export interface McpServeConfig {
 	roots: string[]
 	memoryDir?: string
+	token?: string
 }
 
 function textResult(text: string): { content: [{ type: "text", text: string }] } {
@@ -75,28 +77,171 @@ export async function serveStdio(config: McpServeConfig): Promise<void> {
 	await buildMcpServer(config).connect(new StdioServerTransport())
 }
 
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+	res.writeHead(status, {
+		"content-type": "application/json; charset=utf-8",
+		"cache-control": "no-store",
+	})
+	res.end(JSON.stringify(body))
+}
+
+function isMcpLoopbackHost(host: string | undefined, port: number): boolean {
+	if (!host) return false
+	try {
+		const u = new URL(`http://${host}`)
+		return MCP_LOOPBACK_HOSTS.has(u.hostname) &&
+			!u.username && !u.password && u.port === String(port)
+	} catch {
+		return false
+	}
+}
+
+function isMcpLoopbackOrigin(
+	origin: string | undefined, port: number,
+): boolean {
+	if (origin === undefined) return true
+	try {
+		const u = new URL(origin)
+		return (
+			u.protocol === "http:" && MCP_LOOPBACK_HOSTS.has(u.hostname) &&
+			u.port === String(port) && !u.username && !u.password &&
+			u.pathname === "/" && !u.search && !u.hash
+		)
+	} catch {
+		return false
+	}
+}
+
+function mcpTokenMatches(
+	authHeader: string | undefined,
+	token: string,
+): boolean {
+	const actual = Buffer.from(authHeader ?? "", "utf8")
+	const expected = Buffer.from(`Bearer ${token}`, "utf8")
+	return (
+		actual.length === expected.length &&
+		crypto.timingSafeEqual(actual, expected)
+	)
+}
+
+type BodyParseResult =
+	| { ok: true; value: unknown }
+	| { ok: false; status: number; message: string }
+
+function parseMcpJsonText(raw: string): BodyParseResult {
+	if (!raw) return { ok: true, value: undefined }
+	try {
+		return { ok: true, value: JSON.parse(raw) }
+	} catch {
+		return { ok: false, status: 400, message: "invalid JSON body" }
+	}
+}
+
+async function readMcpJsonBody(req: IncomingMessage): Promise<BodyParseResult> {
+	const ct = req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase()
+	if (ct !== "application/json") {
+		return {
+			ok: false,
+			status: 403,
+			message: "Content-Type: application/json is required",
+		}
+	}
+	const decl = req.headers["content-length"]
+	if (
+		decl !== undefined &&
+		(!/^\d+$/.test(decl) || Number(decl) > MAX_BODY_BYTES)
+	) {
+		return { ok: false, status: 413, message: "request body too large" }
+	}
+	return readBoundedMcpStream(req)
+}
+
+async function readBoundedMcpStream(
+	req: IncomingMessage,
+): Promise<BodyParseResult> {
+	const chunks: Buffer[] = []
+	let total = 0
+	for await (const chunk of req) {
+		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+		total += buf.length
+		if (total > MAX_BODY_BYTES) {
+			return { ok: false, status: 413, message: "request body too large" }
+		}
+		chunks.push(buf)
+	}
+	return parseMcpJsonText(Buffer.concat(chunks).toString("utf8"))
+}
+
+async function dispatchMcpRequest(
+	req: IncomingMessage,
+	res: ServerResponse,
+	config: McpServeConfig,
+	body: unknown,
+): Promise<void> {
+	const transport = new StreamableHTTPServerTransport({
+		sessionIdGenerator: undefined,
+		enableJsonResponse: true,
+	})
+	await buildMcpServer(config).connect(transport)
+	await transport.handleRequest(req, res, body)
+}
+
+function authorizeMcpRequest(
+	req: IncomingMessage, res: ServerResponse,
+	config: McpServeConfig, port: number,
+): boolean {
+	if (!isMcpLoopbackHost(req.headers.host, port)) {
+		sendJson(res, 403, { error: "host is not allowed" })
+		return false
+	}
+	if (!isMcpLoopbackOrigin(req.headers.origin, port)) {
+		sendJson(res, 403, { error: "origin is not allowed" })
+		return false
+	}
+	const envTok = process.env.HEADLESSCODE_MCP_TOKEN?.trim()
+	const token = config.token?.trim() || envTok
+	if (token && !mcpTokenMatches(req.headers.authorization, token)) {
+		sendJson(res, 401, { error: "unauthorized" })
+		return false
+	}
+	return true
+}
+
+async function handleMcpHttpRequest(
+	req: IncomingMessage,
+	res: ServerResponse,
+	config: McpServeConfig,
+	port: number,
+): Promise<void> {
+	if (!authorizeMcpRequest(req, res, config, port)) return
+	const parsed = await readMcpJsonBody(req)
+	if (!parsed.ok) {
+		if (parsed.status === 413) res.setHeader("connection", "close")
+		sendJson(res, parsed.status, { error: parsed.message })
+		if (parsed.status === 413) req.resume()
+		return
+	}
+	await dispatchMcpRequest(req, res, config, parsed.value)
+}
+
 /** Serve over streamable HTTP on 127.0.0.1 (shared-daemon mode). */
-export async function serveHttp(config: McpServeConfig, port: number): Promise<void> {
-	// Stateless mode: one server+transport pair per request, per the
-	// SDK's stateless example. Bodies are parsed here because the raw
-	// node transport requires the parsed JSON as its third argument.
+export async function serveHttp(
+	config: McpServeConfig,
+	port: number,
+): Promise<Server> {
+	let boundPort = port
 	const httpServer = createServer((req, res) => {
-		void (async () => {
-			const chunks: Buffer[] = []
-			for await (const chunk of req) chunks.push(chunk as Buffer)
-			const raw = Buffer.concat(chunks).toString("utf8")
-			const transport = new StreamableHTTPServerTransport({
-				sessionIdGenerator: undefined,
-				enableJsonResponse: true,
-			})
-			await buildMcpServer(config).connect(transport)
-			await transport.handleRequest(req, res, raw ? JSON.parse(raw) : undefined)
-		})().catch(() => {
+		void handleMcpHttpRequest(req, res, config, boundPort).catch(() => {
 			if (!res.headersSent) res.writeHead(500)
 			res.end()
 		})
 	})
 	await new Promise<void>((resolve) => {
-		httpServer.listen(port, "127.0.0.1", resolve)
+		httpServer.listen(port, "127.0.0.1", () => {
+			const addr = httpServer.address()
+			if (addr && typeof addr === "object") boundPort = addr.port
+			resolve()
+		})
 	})
+	return httpServer
 }

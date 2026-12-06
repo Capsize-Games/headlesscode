@@ -66,15 +66,19 @@ async function makeBareRemote(tmpRoot: string, owner: string, repo: string): Pro
  * URL in pushBranch's push actually resolves to the local bare-remotes dir,
  * and credential.helper= so no credential helper ever sees the token URL.
  */
-function makeWrapper(tmpRoot: string): string {
+function makeWrapper(tmpRoot: string, argvLog?: string): string {
 	const wrapperDir = path.join(tmpRoot, "gitbin")
 	fs.mkdirSync(wrapperDir)
 	const wrapper = path.join(wrapperDir, "git")
-	const insteadOfArg = `url.${path.join(tmpRoot, "git-remotes")}/.insteadOf=https://x-access-token:${FAKE_TOKEN}@github.com/`
+	const remoteDir = path.join(tmpRoot, "git-remotes")
+	const insteadOfArg = `url.${remoteDir}/.insteadOf=https://github.com/`
+	const logLine = argvLog ? `printf '%s\\n' "$*" >> "${argvLog}"\n` : ""
 	fs.writeFileSync(
 		wrapper,
 		`#!/usr/bin/env bash\n` +
-			`exec /usr/bin/git -c "${insteadOfArg}" -c credential.helper= "$@"\n`,
+			logLine +
+			`exec /usr/bin/git -c "${insteadOfArg}" ` +
+			`-c credential.helper= "$@"\n`,
 	)
 	fs.chmodSync(wrapper, 0o755)
 	return wrapper
@@ -111,7 +115,8 @@ async function testPushesNamedBranchAndScrubsToken(): Promise<void> {
 	const tmp = await tmpRoot()
 	try {
 		const { bareDir, defaultRef } = await makeBareRemote(tmp, "octo", "hello")
-		const wrapper = makeWrapper(tmp)
+		const argvLog = path.join(tmp, "git-argv.log")
+		const wrapper = makeWrapper(tmp, argvLog)
 		const defaultShaBefore = git(["rev-parse", defaultRef], bareDir)
 		const { localDir, headSha } = makeWorkingRepo(tmp, bareDir, "octo", "hello", "feature-x")
 
@@ -124,6 +129,9 @@ async function testPushesNamedBranchAndScrubsToken(): Promise<void> {
 			getToken: async () => FAKE_TOKEN,
 			gitBin: wrapper,
 		})
+		const loggedArgv = fs.readFileSync(argvLog, "utf-8")
+		assert.ok(!loggedArgv.includes(FAKE_TOKEN), "no token in argv")
+		assert.ok(!loggedArgv.includes("x-access-token:"), "no token url")
 
 		// The push went to the NAMED branch only: refs/heads/feature-x now
 		// exists at the local commit, and the repo's default branch ref is

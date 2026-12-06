@@ -357,35 +357,39 @@ function showDetail(i) {
   const ext = (CODEMAP.externalDeps && CODEMAP.externalDeps[m.path]) || [];
   let html = "";
   html += '<div class="kv"><span class="k">path</span><span class="v">' + escapeHtml(m.path) + "</span></div>";
-  html += '<div class="kv"><span class="k">role</span><span class="v"><span class="badge" style="background:' + color + '">' + m.role + "</span></span></div>";
-  html += '<div class="kv"><span class="k">language</span><span class="v">' + m.language + "</span></div>";
-  html += '<div class="kv"><span class="k">size</span><span class="v">' + m.sizeBytes + " bytes · " + m.lineCount + " lines</span></div>";
-  html += '<div class="kv"><span class="k">layer</span><span class="v">' + layer[i] + "</span></div>";
+  html += '<div class="kv"><span class="k">role</span><span class="v">' +
+    '<span class="badge" style="background:' + escapeHtml(color) + '">' +
+    escapeHtml(m.role) + "</span></span></div>";
+  html += '<div class="kv"><span class="k">language</span><span class="v">' +
+    escapeHtml(m.language) + "</span></div>";
+  html += '<div class="kv"><span class="k">size</span><span class="v">' +
+    m.sizeBytes + " bytes · " + m.lineCount + " lines</span></div>";
+  html += '<div class="kv"><span class="k">layer</span><span class="v">' +
+    escapeHtml(layer[i]) + "</span></div>";
   if (ext.length) {
     html += '<h3>external deps (' + ext.length + ")</h3><ul>";
-    html += ext.slice(0, 40).map((s) => "<li>" + escapeHtml(s) + "</li>").join("");
+    html += ext.slice(0, 40)
+      .map((s) => "<li>" + escapeHtml(s) + "</li>").join("");
     if (ext.length > 40) html += "<li>…</li>";
     html += "</ul>";
   }
-  html += "<h3>imports (" + importOut[i].length + ")</h3><ul>";
-  html += importOut[i].length
-    ? importOut[i].map((p) => '<li><a data-jump="' + CODEMAP.modules[p].path + '">' + escapeHtml(CODEMAP.modules[p].path) + "</a></li>").join("")
+  const jumpList = (ids) => ids.length
+    ? ids.map((p) => {
+        const ep = escapeHtml(CODEMAP.modules[p].path);
+        return '<li><a data-jump="' + ep + '">' + ep + "</a></li>";
+      }).join("")
     : '<li class="empty">none</li>';
+  html += "<h3>imports (" + importOut[i].length + ")</h3><ul>";
+  html += jumpList(importOut[i]);
   html += "</ul>";
   html += "<h3>imported by (" + importIn[i].length + ")</h3><ul>";
-  html += importIn[i].length
-    ? importIn[i].map((p) => '<li><a data-jump="' + CODEMAP.modules[p].path + '">' + escapeHtml(CODEMAP.modules[p].path) + "</a></li>").join("")
-    : '<li class="empty">none</li>';
+  html += jumpList(importIn[i]);
   html += "</ul>";
   html += "<h3>calls (" + callOut[i].length + ")</h3><ul>";
-  html += callOut[i].length
-    ? callOut[i].map((p) => '<li><a data-jump="' + CODEMAP.modules[p].path + '">' + escapeHtml(CODEMAP.modules[p].path) + "</a></li>").join("")
-    : '<li class="empty">none</li>';
+  html += jumpList(callOut[i]);
   html += "</ul>";
   html += "<h3>called by (" + callIn[i].length + ")</h3><ul>";
-  html += callIn[i].length
-    ? callIn[i].map((p) => '<li><a data-jump="' + CODEMAP.modules[p].path + '">' + escapeHtml(CODEMAP.modules[p].path) + "</a></li>").join("")
-    : '<li class="empty">none</li>';
+  html += jumpList(callIn[i]);
   html += "</ul>";
   const flows = (CODEMAP.flows && CODEMAP.flows[m.path]) || [];
   if (m.role === "entrypoint" && flows.length) {
@@ -405,7 +409,12 @@ function showDetail(i) {
   });
 }
 function escapeHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 document.getElementById("detailClose").addEventListener("click", () => {
   detail.classList.remove("open");

@@ -244,6 +244,15 @@ export function startTrendServer(options: TrendServerOptions): Promise<http.Serv
 	})
 }
 
+function escapeTrendHtml(value: string): string {
+	return value
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&#39;")
+}
+
 function renderTrendPage(repoPaths: string[]): string {
 	return `<!doctype html>
 <html>
@@ -290,7 +299,12 @@ ul.insights li { margin-bottom: 10px; }
 <body>
 <div class="wrap">
   <h1>headlesscode: cost-efficiency trend</h1>
-  <p class="sub">Live from <code>cost-history.jsonl</code> across ${repoPaths.length} repo(s): ${repoPaths.map((p) => path.basename(p)).join(", ")}. Refreshes every 30s.</p>
+  <p class="sub">
+    Live from <code>cost-history.jsonl</code> across ${repoPaths.length}
+    repo(s):
+    ${repoPaths.map((p) => escapeTrendHtml(path.basename(p))).join(", ")}.
+    Refreshes every 30s.
+  </p>
   <p class="stamp" id="stamp">loading…</p>
 
   <div class="card">
@@ -313,15 +327,45 @@ ul.insights li { margin-bottom: 10px; }
 <script>
 const SERIES = ["var(--series-1)","var(--series-2)","var(--series-3)","var(--series-4)"];
 const tooltip = document.getElementById("tooltip");
-function showTip(evt, html) {
-  tooltip.innerHTML = html;
+const SVG_NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    node.setAttribute(k, String(v));
+  }
+  return node;
+}
+function showTip(evt, tipData) {
+  tooltip.replaceChildren();
+  const bold = document.createElement("b");
+  bold.textContent = tipData.title;
+  tooltip.appendChild(bold);
+  tooltip.appendChild(document.createElement("br"));
+  tooltip.appendChild(document.createTextNode(tipData.metrics));
+  if (tipData.wastedNote) {
+    tooltip.appendChild(document.createElement("br"));
+    const note = "wasted: " + tipData.wastedNote;
+    tooltip.appendChild(document.createTextNode(note));
+  }
   tooltip.style.opacity = 1;
   tooltip.style.left = (evt.clientX + 14) + "px";
   tooltip.style.top = (evt.clientY + 14) + "px";
 }
 function hideTip() { tooltip.style.opacity = 0; }
-window.__tip = showTip;
-window.__hidetip = hideTip;
+
+function addGrid(svg, W, padL, padR, maxY, yFn) {
+  for (let s = 0; s <= 4; s++) {
+    const val = (maxY / 4) * s, yy = yFn(val);
+    svg.appendChild(svgEl("line", {
+      class: "gridline", x1: padL, x2: W - padR, y1: yy, y2: yy,
+    }));
+    const lbl = svgEl("text", {
+      class: "axis-label", x: padL - 6, y: yy + 3, "text-anchor": "end",
+    });
+    lbl.textContent = val.toFixed(2);
+    svg.appendChild(lbl);
+  }
+}
 
 function lineChart(el, legendEl, repos) {
   const W = 900, H = 240, padL = 44, padR = 12, padT = 14, padB = 26;
@@ -331,39 +375,64 @@ function lineChart(el, legendEl, repos) {
   const maxLen = Math.max(1, ...repos.map(r => r.points.length));
   const x = i => padL + (maxLen <= 1 ? 0 : (i / (maxLen - 1)) * plotW);
   const y = v => padT + plotH - (v / maxY) * plotH;
-
-  let gridlines = "";
-  for (let s = 0; s <= 4; s++) {
-    const val = (maxY/4)*s, yy = y(val);
-    gridlines += \`<line class="gridline" x1="\${padL}" x2="\${W-padR}" y1="\${yy}" y2="\${yy}"/>
-      <text class="axis-label" x="\${padL-6}" y="\${yy+3}" text-anchor="end">\${val.toFixed(2)}</text>\`;
-  }
-
-  let body = "";
+  const svg = svgEl("svg", {
+    viewBox: "0 0 " + W + " " + H, width: "100%", height: H,
+  });
+  addGrid(svg, W, padL, padR, maxY, y);
+  svg.appendChild(svgEl("line", {
+    class: "baseline", x1: padL, x2: W - padR,
+    y1: padT + plotH, y2: padT + plotH,
+  }));
   repos.forEach((r, ri) => {
     const color = SERIES[ri % SERIES.length];
     if (r.points.length === 0) return;
-    const pathD = r.points.map((p,i) => \`\${i===0?"M":"L"}\${x(i).toFixed(1)},\${y(p.rate).toFixed(1)}\`).join(" ");
-    body += \`<path d="\${pathD}" fill="none" stroke="\${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>\`;
-    body += r.points.map((p,i) => {
-      const cx = x(i), cy = y(p.rate);
-      const rad = p.wasted ? 5 : 3.5;
-      const fill = p.wasted ? "var(--status-critical)" : color;
-      const stroke = p.wasted ? \`stroke="var(--surface-1)" stroke-width="2"\` : "";
-      const tip = \`<b>\${r.name} · \${p.groupName} · #\${p.issues.join(",")}</b><br>$\${p.costUsd.toFixed(4)} · \${p.iterations} iter · \${p.rate.toFixed(3)} $/1k-iter\${p.wasted ? "<br>wasted: " + p.wastedNote : ""}\`;
-      return \`<circle cx="\${cx.toFixed(1)}" cy="\${cy.toFixed(1)}" r="\${rad}" fill="\${fill}" \${stroke}
-        onmousemove='window.__tip(event, \${JSON.stringify(tip)})' onmouseleave='window.__hidetip()' style="cursor:pointer"/>\`;
-    }).join("");
+    const pathD = r.points.map((p, i) =>
+      (i === 0 ? "M" : "L") + x(i).toFixed(1) + "," + y(p.rate).toFixed(1)
+    ).join(" ");
+    svg.appendChild(svgEl("path", {
+      d: pathD, fill: "none", stroke: color, "stroke-width": 2,
+      "stroke-linecap": "round", "stroke-linejoin": "round",
+    }));
+    r.points.forEach((p, i) => {
+      const attrs = {
+        cx: x(i).toFixed(1), cy: y(p.rate).toFixed(1),
+        r: p.wasted ? 5 : 3.5,
+        fill: p.wasted ? "var(--status-critical)" : color,
+      };
+      if (p.wasted) {
+        attrs.stroke = "var(--surface-1)";
+        attrs["stroke-width"] = 2;
+      }
+      const c = svgEl("circle", attrs);
+      c.style.cursor = "pointer";
+      const tipData = {
+        title: r.name + " · " + p.groupName + " · #" + p.issues.join(","),
+        metrics: "$" + p.costUsd.toFixed(4) + " · " + p.iterations +
+          " iter · " + p.rate.toFixed(3) + " $/1k-iter",
+        wastedNote: p.wasted ? (p.wastedNote || "") : "",
+      };
+      c.addEventListener("mousemove", evt => showTip(evt, tipData));
+      c.addEventListener("mouseleave", hideTip);
+      svg.appendChild(c);
+    });
   });
-
-  el.innerHTML = \`<svg viewBox="0 0 \${W} \${H}" width="100%" height="\${H}">
-    \${gridlines}
-    <line class="baseline" x1="\${padL}" x2="\${W-padR}" y1="\${padT+plotH}" y2="\${padT+plotH}"/>
-    \${body}
-  </svg>\`;
-
-  legendEl.innerHTML = repos.map((r, ri) => \`<span><span class="dot" style="background:\${SERIES[ri % SERIES.length]}"></span>\${r.name}</span>\`).join("")
-    + \`<span><span class="dot" style="background:var(--status-critical)"></span>wasted session</span>\`;
+  el.replaceChildren(svg);
+  const legItems = repos.map((r, ri) => {
+    const span = document.createElement("span");
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.style.background = SERIES[ri % SERIES.length];
+    span.appendChild(dot);
+    span.appendChild(document.createTextNode(r.name));
+    return span;
+  });
+  const wSpan = document.createElement("span");
+  const wDot = document.createElement("span");
+  wDot.className = "dot";
+  wDot.style.background = "var(--status-critical)";
+  wSpan.appendChild(wDot);
+  wSpan.appendChild(document.createTextNode("wasted session"));
+  legendEl.replaceChildren(...legItems, wSpan);
 }
 
 function barChart(el, repos) {
@@ -372,35 +441,56 @@ function barChart(el, repos) {
   const maxY = Math.max(1e-6, ...repos.map(r => r.avgRate)) * 1.2;
   const y = v => padT + plotH - (v / maxY) * plotH;
   const bw = plotW / Math.max(1, repos.length) * 0.4;
-  let gridlines = "";
-  for (let s = 0; s <= 4; s++) {
-    const val = (maxY/4)*s, yy = y(val);
-    gridlines += \`<line class="gridline" x1="\${padL}" x2="\${W-padR}" y1="\${yy}" y2="\${yy}"/>
-      <text class="axis-label" x="\${padL-6}" y="\${yy+3}" text-anchor="end">\${val.toFixed(2)}</text>\`;
-  }
-  const bars = repos.map((r,i) => {
-    const cx = padL + (i+0.5)/repos.length*plotW;
-    const barY = y(r.avgRate), barH = (padT+plotH)-barY;
-    const color = SERIES[i % SERIES.length];
-    return \`<rect x="\${(cx-bw/2).toFixed(1)}" y="\${barY.toFixed(1)}" width="\${bw.toFixed(1)}" height="\${barH.toFixed(1)}" rx="4" fill="\${color}"/>
-      <text class="axis-label" x="\${cx.toFixed(1)}" y="\${padT+plotH+16}" text-anchor="middle">\${r.name}</text>
-      <text x="\${cx.toFixed(1)}" y="\${(barY-6).toFixed(1)}" text-anchor="middle" font-size="12" fill="var(--text-primary)" font-weight="600">\${r.avgRate.toFixed(3)}</text>\`;
-  }).join("");
-  el.innerHTML = \`<svg viewBox="0 0 \${W} \${H}" width="100%" height="\${H}">
-    \${gridlines}
-    <line class="baseline" x1="\${padL}" x2="\${W-padR}" y1="\${padT+plotH}" y2="\${padT+plotH}"/>
-    \${bars}
-  </svg>\`;
+  const svg = svgEl("svg", {
+    viewBox: "0 0 " + W + " " + H, width: "100%", height: H,
+  });
+  addGrid(svg, W, padL, padR, maxY, y);
+  svg.appendChild(svgEl("line", {
+    class: "baseline", x1: padL, x2: W - padR,
+    y1: padT + plotH, y2: padT + plotH,
+  }));
+  repos.forEach((r, i) => {
+    const cx = padL + (i + 0.5) / repos.length * plotW;
+    const barY = y(r.avgRate), barH = (padT + plotH) - barY;
+    svg.appendChild(svgEl("rect", {
+      x: (cx - bw / 2).toFixed(1), y: barY.toFixed(1),
+      width: bw.toFixed(1), height: barH.toFixed(1),
+      rx: 4, fill: SERIES[i % SERIES.length],
+    }));
+    const nameEl = svgEl("text", {
+      class: "axis-label", x: cx.toFixed(1), y: padT + plotH + 16,
+      "text-anchor": "middle",
+    });
+    nameEl.textContent = r.name;
+    svg.appendChild(nameEl);
+    const valEl = svgEl("text", {
+      x: cx.toFixed(1), y: (barY - 6).toFixed(1), "text-anchor": "middle",
+      "font-size": 12, fill: "var(--text-primary)", "font-weight": 600,
+    });
+    valEl.textContent = r.avgRate.toFixed(3);
+    svg.appendChild(valEl);
+  });
+  el.replaceChildren(svg);
 }
 
 async function refresh() {
   try {
     const res = await fetch("/api/trend");
     const data = await res.json();
-    document.getElementById("stamp").textContent = "last updated " + new Date(data.generatedAt).toLocaleString();
-    lineChart(document.getElementById("chart-lines"), document.getElementById("legend-lines"), data.repos);
+    document.getElementById("stamp").textContent =
+      "last updated " + new Date(data.generatedAt).toLocaleString();
+    lineChart(
+      document.getElementById("chart-lines"),
+      document.getElementById("legend-lines"),
+      data.repos,
+    );
     barChart(document.getElementById("chart-bars"), data.repos);
-    document.getElementById("insights").innerHTML = data.insights.map(t => "<li>" + t + "</li>").join("");
+    const items = data.insights.map(t => {
+      const li = document.createElement("li");
+      li.textContent = t;
+      return li;
+    });
+    document.getElementById("insights").replaceChildren(...items);
   } catch (err) {
     document.getElementById("stamp").textContent = "failed to load: " + err;
   }

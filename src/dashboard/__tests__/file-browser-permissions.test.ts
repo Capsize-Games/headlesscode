@@ -505,9 +505,13 @@ async function testPermissionsTokenGate(): Promise<void> {
 			)
 			assert.equal(goodAuth.status, 200)
 
-			// GET /api/settings/permissions stays open (read-only, and not a
-			// workspace-file-content route) even when a token is configured.
-			const get = await getJson(base, url)
+			// GET /api/settings/permissions is also gated when a token is
+			// configured (T6-01 default-deny across /api/*).
+			const getNoAuth = await getJson(base, url)
+			assert.equal(getNoAuth.status, 401)
+			const get = await getJson(base, url, {
+				authorization: "Bearer sekret",
+			})
 			assert.equal(get.status, 200)
 
 			// The file-browser GET routes ARE gated by the same token (SEC-7):

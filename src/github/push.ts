@@ -26,6 +26,8 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 
+import { githubAuthEnv, redactGitHubTokens } from "./provision.js"
+
 const execFileP = promisify(execFile)
 
 export interface PushOptions {
@@ -71,52 +73,23 @@ export async function pushBranch(options: PushOptions): Promise<void> {
 		throw new PushError("pushBranch: no installation token provided")
 	}
 
-	// GitHub's documented pattern for App installation tokens (same as
-	// provision.ts): git push https://x-access-token:<token>@github.com/<owner>/<repo>.git
-	const authenticatedUrl = `https://x-access-token:${token}@github.com/${owner}/${repo}.git`
-
-	// Capture the CURRENT origin URL BEFORE touching anything. Whatever it is
-	// (a provisioned repo's token-free clean URL, or anything else), it gets
-	// restored verbatim after the push — so this call is a no-op on the
-	// remote config except for the transient authenticated window inside it.
-	let originalUrl: string
-	try {
-		const { stdout } = await execFileP(gitBin, ["-C", localDir, "remote", "get-url", "origin"], { timeout: 30_000 })
-		originalUrl = stdout.trim()
-	} catch (err) {
-		throw new PushError(
-			`pushBranch: cannot read the 'origin' remote URL in ${localDir}: ${err instanceof Error ? err.message : String(err)}`,
-			{ cause: err },
-		)
-	}
+	const cleanUrl = `https://github.com/${owner}/${repo}.git`
 
 	try {
-		await execFileP(gitBin, ["-C", localDir, "remote", "set-url", "origin", authenticatedUrl], { timeout: 30_000 })
-		// Always an EXPLICIT named-branch refspec: `git push origin HEAD:<name>`
+		// Always an EXPLICIT named-branch refspec: `git push <url> HEAD:<name>`
 		// creates/updates exactly <name> on the remote and never touches the
 		// repo's default branch (no bare `git push`, no upstream inference).
-		await execFileP(gitBin, ["-C", localDir, "push", "origin", `HEAD:${branchName}`], { timeout: 120_000 })
+		await execFileP(
+			gitBin,
+			["-C", localDir, "push", cleanUrl, `HEAD:${branchName}`],
+			{ env: githubAuthEnv(token), timeout: 120_000 },
+		)
 	} catch (err) {
+		const raw = err instanceof Error ? err.message : String(err)
 		throw new PushError(
-			`pushBranch: git push ${owner}/${repo} failed for branch '${branchName}': ${
-				err instanceof Error ? err.message : String(err)
-			}`,
+			`pushBranch: git push ${owner}/${repo} failed for branch ` +
+				`'${branchName}': ${redactGitHubTokens(raw, token)}`,
 			{ cause: err },
 		)
-	} finally {
-		// Security: strip the token out of .git/config IMMEDIATELY — including
-		// on failure. If the restore itself fails, that is the one error we
-		// cannot paper over (the token may be on disk), so it REPLACES any
-		// push error.
-		try {
-			await execFileP(gitBin, ["-C", localDir, "remote", "set-url", "origin", originalUrl], { timeout: 30_000 })
-		} catch (err) {
-			throw new PushError(
-				`pushBranch: failed to strip the token from the origin URL in ${localDir}/.git/config: ${
-					err instanceof Error ? err.message : String(err)
-				}`,
-				{ cause: err },
-			)
-		}
 	}
 }

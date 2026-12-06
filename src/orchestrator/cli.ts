@@ -3158,20 +3158,21 @@ export async function orchestrateMain(argv: string[]): Promise<number> {
 			return 1
 		}
 		const batch = options.batch ?? `round-${new Date().toISOString().slice(0, 10)}`
-		const gateCmd = [
-			`bash ${path.join(HARNESS_ROOT_TS, "scripts", "deploy-gate.sh")}`,
-			`"${repo}"`,
-			`--batch "${batch}"`,
-			options.deployArgs ? `--deploy-args "${options.deployArgs}"` : "",
+		const gateArgs = [
+			path.join(HARNESS_ROOT_TS, "scripts", "deploy-gate.sh"),
+			repo,
+			"--batch",
+			batch,
 		]
-			.filter(Boolean)
-			.join(" ")
+		if (options.deployArgs) {
+			gateArgs.push("--deploy-args", options.deployArgs)
+		}
 		process.stdout.write(`[orchestrate] running automatic deploy...\n`)
-		// Same `bash -c` pattern as the spawn call above (no double-bash).
-		const gateResult = spawnSync("bash", ["-c", gateCmd], {
+		const gateResult = spawnSync("bash", gateArgs, {
 			cwd: repo,
 			env: { ...process.env },
 			stdio: "inherit",
+			shell: false,
 		})
 		if (gateResult.status !== 0) {
 			process.stderr.write(
