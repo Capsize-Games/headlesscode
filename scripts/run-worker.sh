@@ -264,72 +264,16 @@ if [ "$TASK_FLAG" = "--task-file" ] && [ ! -s "$TASK_PATH" ]; then
     exit 2
 fi
 
-# ── Build the wrapper that runs the CLI and records completion ─────────────
-# The wrapper runs in its own `bash -c` (deliberately WITHOUT `set -e` so the
-# completion markers are always written, even when the CLI fails). It:
-#   - cd's into the harness root (HEADLESSCODE_CLI resolves from there),
-#   - runs the CLI with the resolved task flag + workspace + mode,
-#   - records the exit code and creates the .harness.done marker dir.
-# Env is inherited, so OPENROUTER_* flows through unchanged.
-MODEL_ARG=""
-if [ -n "$MODEL" ]; then
-    MODEL_ARG="--model '$MODEL'"
-fi
-LOG_FILE_ARG=""
-if [ -n "$LOG_FILE" ]; then
-    LOG_FILE_ARG="--log-file '$LOG_FILE'"
-fi
-MEMORY_DIR_ARG=""
-if [ -n "${HEADLESSCODE_MEMORY_DIR:-}" ]; then
-    MEMORY_DIR_ARG="--memory-dir '$HEADLESSCODE_MEMORY_DIR'"
-fi
-
-# Phase 6: forward the per-session budget env vars as CLI flags (the CLI also
-# reads them from env, but forwarding makes the budget visible in harness.log).
-BUDGET_ARG=""
-if [ -n "${HEADLESSCODE_MAX_COST_USD:-}" ]; then
-    BUDGET_ARG="$BUDGET_ARG --max-cost-usd '$HEADLESSCODE_MAX_COST_USD'"
-fi
-if [ -n "${HEADLESSCODE_MAX_DURATION_MS:-}" ]; then
-    BUDGET_ARG="$BUDGET_ARG --max-duration-ms '$HEADLESSCODE_MAX_DURATION_MS'"
-fi
-
-# Decision escalation: forward the env var as a CLI flag too (visible in
-# harness.log), same rationale as the budget args above.
-if [ -n "${HEADLESSCODE_DECISION_TIMEOUT_MS:-}" ]; then
-    BUDGET_ARG="$BUDGET_ARG --decision-timeout-ms '$HEADLESSCODE_DECISION_TIMEOUT_MS'"
-fi
-
-# Iteration cap: forward as a CLI flag too, same rationale as above. An
-# explicit --max-iterations flag on this script beats the env var.
+# ── Build the argv + static wrapper that runs the CLI and records completion ──
+# Dynamic values flow through exported env vars and positional args ("$@" /
+# JSON argv), NEVER string interpolation into bash -c. Deliberately WITHOUT
+# `set -e` inside the wrapper so completion markers are always written.
+read -r -a CLI_PARTS <<< "$CLI"
 MAX_ITERATIONS_VALUE="${MAX_ITERATIONS:-${HEADLESSCODE_MAX_ITERATIONS:-}}"
-if [ -n "$MAX_ITERATIONS_VALUE" ]; then
-    BUDGET_ARG="$BUDGET_ARG --max-iterations '$MAX_ITERATIONS_VALUE'"
-fi
-
-# Sliding-window history cap (messages, not tokens): forward as a CLI flag too.
-if [ -n "${HEADLESSCODE_WINDOW_SIZE:-}" ]; then
-    BUDGET_ARG="$BUDGET_ARG --window-size '$HEADLESSCODE_WINDOW_SIZE'"
-fi
-
-# Issue #136 Part B: after the worker exits, diff the MAIN checkout against
-# the pre-launch snapshot (taken below) — a worker that wrote outside its
-# worktree trips the wire (marker file + loud harness.log lines). Runs
-# before mkdir .done, so a present .done marker implies the check ran.
-TRIPWIRE_CHECK="bash '$HARNESS_ROOT/scripts/check-main-tree-clean.sh' worker check '$WT_PATH' || echo 'TRIPWIRE-FAILED: main-tree check did not run — confinement unverified for this run'"
-
-WRAPPER="
-cd '$HARNESS_ROOT'
-$CLI $TASK_FLAG '$TASK_PATH' --workspace '$WT_PATH' --mode '$MODE' $MODEL_ARG $LOG_FILE_ARG $MEMORY_DIR_ARG $BUDGET_ARG
-CODE=\$?
-printf '%s' \"\$CODE\" > '$WT_PATH/.harness.exit'
-$TRIPWIRE_CHECK
-mkdir '$WT_PATH/.harness.done' 2>/dev/null
-exit \$CODE
-"
+PROMPT_CLEANUP=""
+CMD_ARGS=()
 
 if [ "$EXECUTOR" = "muse" ]; then
-    PROMPT_CLEANUP=""
     mkdir -p "$WT_PATH/.headlesscode/scratch"
     if [ "$TASK_FLAG" = "--task-file" ]; then
         MUSE_PROMPT_FILE="$TASK_PATH"
@@ -338,28 +282,10 @@ if [ "$EXECUTOR" = "muse" ]; then
         printf '%s' "$TASK_PATH" > "$MUSE_PROMPT_FILE"
         PROMPT_CLEANUP="$MUSE_PROMPT_FILE"
     fi
-    MAX_MODEL_STEPS_VALUE="${MAX_ITERATIONS:-${HEADLESSCODE_MAX_ITERATIONS:-}}"
-    TRIPWIRE_CHECK_Q="bash $(printf '%q' "$HARNESS_ROOT/scripts/check-main-tree-clean.sh") worker check $(printf '%q' "$WT_PATH") || echo $(printf '%q' "TRIPWIRE-FAILED: main-tree check did not run — confinement unverified for this run")"
-    WRAPPER="cd $(printf '%q' "$HARNESS_ROOT")
-bash $(printf '%q' "$HARNESS_ROOT/scripts/run-muse-worker.sh") \
-  $(printf '%q' "$WT_PATH") $(printf '%q' "$MUSE_PROMPT_FILE") \
-  $(printf '%q' "$MUSE_MODEL") $(printf '%q' "$MAX_MODEL_STEPS_VALUE")
-CODE=\$?
-if [ -n $(printf '%q' "$PROMPT_CLEANUP") ]; then rm -f -- $(printf '%q' "$PROMPT_CLEANUP"); fi
-printf '%s' \"\$CODE\" > $(printf '%q' "$WT_PATH/.harness.exit")
-$TRIPWIRE_CHECK_Q
-mkdir $(printf '%q' "$WT_PATH/.harness.done") 2>/dev/null
-exit \$CODE
-"
-fi
-
-if [ "${HEADLESSCODE_EXECUTION_PROVIDER:-local}" = "openshell" ]; then
+    CMD_ARGS=(bash "$HARNESS_ROOT/scripts/run-muse-worker.sh" "$WT_PATH" "$MUSE_PROMPT_FILE" "$MUSE_MODEL" "$MAX_ITERATIONS_VALUE")
+elif [ "${HEADLESSCODE_EXECUTION_PROVIDER:-local}" = "openshell" ]; then
     if [ -z "${HEADLESSCODE_OPENSHELL_POLICY:-}" ] || [ ! -f "$HEADLESSCODE_OPENSHELL_POLICY" ]; then
         echo "run-worker: set HEADLESSCODE_OPENSHELL_POLICY to an existing policy file when using OpenShell" >&2
-        exit 2
-    fi
-    if [ "$EXECUTOR" = "muse" ]; then
-        echo "run-worker: Muse executor requires the local execution provider; OpenShell dispatch is not supported" >&2
         exit 2
     fi
     REPO_ROOT="${TARGET_REPO:-$(git -C "$WT_PATH" rev-parse --show-toplevel)}"
@@ -372,20 +298,49 @@ if [ "${HEADLESSCODE_EXECUTION_PROVIDER:-local}" = "openshell" ]; then
     [ -n "${HEADLESSCODE_MAX_DURATION_MS:-}" ] && SANDBOX_ARGS+=(--max-duration-ms "$HEADLESSCODE_MAX_DURATION_MS")
     [ -n "${HEADLESSCODE_DECISION_TIMEOUT_MS:-}" ] && SANDBOX_ARGS+=(--decision-timeout-ms "$HEADLESSCODE_DECISION_TIMEOUT_MS")
     [ -n "${HEADLESSCODE_WINDOW_SIZE:-}" ] && SANDBOX_ARGS+=(--window-size "$HEADLESSCODE_WINDOW_SIZE")
-    printf -v SANDBOX_ARGS_QUOTED ' %q' "${SANDBOX_ARGS[@]}"
-    WRAPPER="
-cd '$HARNESS_ROOT'
-$CLI${SANDBOX_ARGS_QUOTED}
-CODE=\$?
-printf '%s' \"\$CODE\" > '$WT_PATH/.harness.exit'
-$TRIPWIRE_CHECK
-mkdir '$WT_PATH/.harness.done' 2>/dev/null
-exit \$CODE
-"
-elif [ "${HEADLESSCODE_EXECUTION_PROVIDER:-local}" != "local" ]; then
+    CMD_ARGS=("${CLI_PARTS[@]}" "${SANDBOX_ARGS[@]}")
+elif [ "${HEADLESSCODE_EXECUTION_PROVIDER:-local}" = "local" ]; then
+    CMD_ARGS=("${CLI_PARTS[@]}" "$TASK_FLAG" "$TASK_PATH" --workspace "$WT_PATH" --mode "$MODE")
+    [ -n "$MODEL" ] && CMD_ARGS+=(--model "$MODEL")
+    [ -n "$LOG_FILE" ] && CMD_ARGS+=(--log-file "$LOG_FILE")
+    [ -n "${HEADLESSCODE_MEMORY_DIR:-}" ] && CMD_ARGS+=(--memory-dir "$HEADLESSCODE_MEMORY_DIR")
+    [ -n "${HEADLESSCODE_MAX_COST_USD:-}" ] && CMD_ARGS+=(--max-cost-usd "$HEADLESSCODE_MAX_COST_USD")
+    [ -n "${HEADLESSCODE_MAX_DURATION_MS:-}" ] && CMD_ARGS+=(--max-duration-ms "$HEADLESSCODE_MAX_DURATION_MS")
+    [ -n "${HEADLESSCODE_DECISION_TIMEOUT_MS:-}" ] && CMD_ARGS+=(--decision-timeout-ms "$HEADLESSCODE_DECISION_TIMEOUT_MS")
+    [ -n "$MAX_ITERATIONS_VALUE" ] && CMD_ARGS+=(--max-iterations "$MAX_ITERATIONS_VALUE")
+    [ -n "${HEADLESSCODE_WINDOW_SIZE:-}" ] && CMD_ARGS+=(--window-size "$HEADLESSCODE_WINDOW_SIZE")
+else
     echo "run-worker: unsupported HEADLESSCODE_EXECUTION_PROVIDER='$HEADLESSCODE_EXECUTION_PROVIDER' (expected local or openshell)" >&2
     exit 2
 fi
+
+export _HC_HARNESS_ROOT="$HARNESS_ROOT"
+export _HC_WT_PATH="$WT_PATH"
+export _HC_PROMPT_CLEANUP="$PROMPT_CLEANUP"
+
+# Static wrapper body — zero variable interpolation.
+IFS= read -r -d '' WRAPPER_BODY <<'WRAPPER_EOF' || true
+if [ "${_HC_WRITE_PGID:-0}" = "1" ]; then
+    printf '%s' "$$" > "$_HC_WT_PATH/.harness.pgid"
+fi
+if [ "${_HC_WAIT_FD3:-0}" = "1" ]; then
+    read -r _ <&3 || exit 125
+fi
+cd "$_HC_HARNESS_ROOT" || exit 1
+if [ "${_HC_RUN_JSON_CMD:-0}" = "1" ]; then
+    node -e 'const {spawnSync}=require("node:child_process");const a=JSON.parse(process.env._HC_CMD_JSON);const r=spawnSync(a[0],a.slice(1),{stdio:"inherit"});process.exit(r.status??1);'
+else
+    "$@"
+fi
+CODE=$?
+if [ -n "${_HC_PROMPT_CLEANUP:-}" ]; then
+    rm -f -- "$_HC_PROMPT_CLEANUP"
+fi
+printf '%s' "$CODE" > "$_HC_WT_PATH/.harness.exit"
+bash "$_HC_HARNESS_ROOT/scripts/check-main-tree-clean.sh" worker check "$_HC_WT_PATH" || echo 'TRIPWIRE-FAILED: main-tree check did not run — confinement unverified for this run'
+mkdir "$_HC_WT_PATH/.harness.done" 2>/dev/null
+exit "$CODE"
+WRAPPER_EOF
 
 # ── Launch detached + record pid + pgid ─────────────────────────────────────
 rm -f "$WT_PATH/.harness.exit"
@@ -421,10 +376,9 @@ if command -v setsid >/dev/null 2>&1; then
 else
     echo "run-worker: warning: setsid not found — worker will share the caller's process group; stopping it can only kill the wrapper PID (issue #20)" >&2
 fi
-if [ "$SETSID_OK" -eq 1 ] && [ -z "$JOB_ATTEMPT" ]; then
-    WRAPPER="printf '%s' \"\$\$\" > '$WT_PATH/.harness.pgid'
-$WRAPPER"
-fi
+export _HC_WRITE_PGID="$SETSID_OK"
+export _HC_WAIT_FD3="0"
+export _HC_RUN_JSON_CMD="0"
 
 if [ -n "$JOB_ATTEMPT" ]; then
     if [ "$(uname -s)" != "Linux" ] || [ "$SETSID_OK" -ne 1 ] || ! command -v node >/dev/null 2>&1; then
@@ -444,12 +398,13 @@ if [ -n "$JOB_ATTEMPT" ]; then
         echo "run-worker: supervisor receipts already exist for this attempt; refusing duplicate launch" >&2
         exit 2
     fi
-    WRAPPER="printf '%s' \"\$\$\" > '$WT_PATH/.harness.pgid'
-read -r _ <&3 || exit 125
-$WRAPPER"
+    export _HC_WRITE_PGID="1"
+    export _HC_WAIT_FD3="1"
+    export _HC_RUN_JSON_CMD="1"
+    export _HC_CMD_JSON="$(node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' "${CMD_ARGS[@]}")"
     WRAPPER_PATH="$JOB_RECEIPT_DIR/$JOB_GROUP.wrapper.$$.sh"
     rm -f -- "$WT_PATH/.harness.pid" "$WT_PATH/.harness.supervisor.pid"
-    printf '%s' "$WRAPPER" > "$WRAPPER_PATH"
+    printf '%s' "$WRAPPER_BODY" > "$WRAPPER_PATH"
     chmod 600 "$WRAPPER_PATH"
     nohup setsid node "$HARNESS_ROOT/scripts/supervise-job-worker.mjs" \
         "$WT_PATH" "$JOB_RECEIPT_DIR" "$JOB_ATTEMPT" "$JOB_GROUP" "$WRAPPER_PATH" \
@@ -486,9 +441,9 @@ $WRAPPER"
 fi
 
 if [ "$SETSID_OK" -eq 1 ]; then
-    nohup setsid bash -c "$WRAPPER" >>"$WT_PATH/harness.log" 2>&1 &
+    nohup setsid bash -c "$WRAPPER_BODY" _ "${CMD_ARGS[@]}" >>"$WT_PATH/harness.log" 2>&1 &
 else
-    nohup bash -c "$WRAPPER" >>"$WT_PATH/harness.log" 2>&1 &
+    nohup bash -c "$WRAPPER_BODY" _ "${CMD_ARGS[@]}" >>"$WT_PATH/harness.log" 2>&1 &
 fi
 PID=$!
 printf '%s' "$PID" > "$WT_PATH/.harness.pid"

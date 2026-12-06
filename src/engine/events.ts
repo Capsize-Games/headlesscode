@@ -91,6 +91,30 @@ export interface EventRecord {
 	[field: string]: unknown
 }
 
+/** True when sessionId is a safe single segment (no `.`/`..` or slashes). */
+export function isSafeSessionId(sessionId: string): boolean {
+	return (
+		sessionId !== "." &&
+		sessionId !== ".." &&
+		/^[a-zA-Z0-9._-]+$/.test(sessionId)
+	)
+}
+
+/** Assert `targetPath` resolves strictly inside `baseDir`. */
+export function assertContainedPath(
+	baseDir: string,
+	targetPath: string,
+	label = "path",
+): string {
+	const baseAbs = path.resolve(baseDir)
+	const targetAbs = path.resolve(targetPath)
+	const rel = path.relative(baseAbs, targetAbs)
+	if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+		throw new Error(`Invalid ${label}: escapes root directory`)
+	}
+	return targetAbs
+}
+
 /** The events dir for a workspace: `<workspaceRoot>/.headlesscode/events`. */
 export function eventsDir(workspaceRoot: string): string {
 	return path.join(workspaceRoot, ".headlesscode", "events")
@@ -98,7 +122,15 @@ export function eventsDir(workspaceRoot: string): string {
 
 /** The event feed file path for one session. */
 export function eventsFilePath(workspaceRoot: string, sessionId: string): string {
-	return path.join(eventsDir(workspaceRoot), `${sessionId}.jsonl`)
+	if (!isSafeSessionId(sessionId)) {
+		throw new Error(`Invalid sessionId: ${sessionId}`)
+	}
+	const dir = eventsDir(workspaceRoot)
+	return assertContainedPath(
+		dir,
+		path.join(dir, `${sessionId}.jsonl`),
+		"sessionId",
+	)
 }
 
 /**

@@ -23,9 +23,17 @@
  *   sessions (explicit `config.tools`) never register these handlers.
  */
 import accessMcpResource from "../vendor/zoo-code/src/core/prompts/tools/native-tools/access_mcp_resource.js"
-import { getGroupName } from "../vendor/zoo-code/src/shared/modes.js"
 import type { ModeConfig } from "../vendor/zoo-code/types/index.js"
-import type { McpHub, McpResourceLike } from "../vendor/zoo-code/src/services/mcp/McpHub.js"
+import type { McpHub } from "../vendor/zoo-code/src/services/mcp/McpHub.js"
+import {
+	buildMcpListTool,
+	mcpError,
+	mcpErrorMessage,
+	mcpServersForMode,
+	requiredMcpString,
+	runMcpServerList,
+	truncateMcpText,
+} from "./mcp-tool-helpers.js"
 import type { ChatTool, ToolContext, ToolHandler, ToolResult } from "./types.js"
 
 /** Structural hub surface this module needs — satisfied by McpHub; tests use a stub. */
@@ -46,100 +54,74 @@ export const MAX_MCP_RESOURCE_URI_CHARS = 2048
 /** Absolute URIs only (`file:///…`, `server://…`); bare paths/URLs are rejected. */
 export const MCP_RESOURCE_URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/
 
-/** Headless-owned discovery companion to the vendored `access_mcp_resource`. */
-export const MCP_LIST_RESOURCES_TOOL: ChatTool = {
-	type: "function",
-	function: {
-		name: MCP_LIST_RESOURCES_TOOL_NAME,
-		description:
-			"List the resources advertised by one connected MCP server. Resources are server-provided data sources (files, API responses, system information) usable as context. Pass a returned URI to access_mcp_resource to read it.",
-		strict: true,
-		parameters: {
-			type: "object",
-			properties: {
-				server_name: {
-					type: "string",
-					description: "The name of the connected MCP server whose resources to list.",
-				},
-			},
-			required: ["server_name"],
-			additionalProperties: false,
-		},
-	},
-}
+/** Headless-owned discovery companion to `access_mcp_resource`. */
+export const MCP_LIST_RESOURCES_TOOL: ChatTool = buildMcpListTool(
+	MCP_LIST_RESOURCES_TOOL_NAME,
+	"List the resources advertised by one connected MCP server. " +
+		"Pass a returned URI to access_mcp_resource to read it.",
+	"The name of the connected MCP server whose resources to list.",
+)
 
 /** Truncate a rendered resource to the model-facing bound, naming the cut. */
-export function truncateMcpResourceText(text: string, maxChars: number = MAX_MCP_RESOURCE_TEXT_CHARS): string {
-	if (text.length <= maxChars) return text
-	return `${text.slice(0, maxChars)}\n…[truncated: showing ${maxChars} of ${text.length} chars]`
+export function truncateMcpResourceText(
+	text: string,
+	maxChars: number = MAX_MCP_RESOURCE_TEXT_CHARS,
+): string {
+	return truncateMcpText(text, maxChars)
 }
 
 /**
- * Resource-tool schemas visible to a mode: the same mcp-group +
- * allowedMcpServers gate as mcpToolsForMode, plus at least one in-scope
- * connected server must actually expose resources (no dead tools).
+ * Resource-tool schemas visible to a mode: mcp-group + allowedMcpServers
+ * gate, plus at least one in-scope connected server exposes resources.
  */
-export function mcpResourceToolsForMode(hub: McpResourceHub | undefined, mode: ModeConfig): ChatTool[] {
-	if (!hub || !mode.groups.some((group) => getGroupName(group) === "mcp")) return []
-	const allowed = mode.allowedMcpServers
-	const servers = hub.getServers().filter((server) => !allowed || allowed.includes(server.name))
+export function mcpResourceToolsForMode(
+	hub: McpResourceHub | undefined,
+	mode: ModeConfig,
+): ChatTool[] {
+	const servers = mcpServersForMode(hub, mode)
 	if (!servers.some((server) => (server.resources?.length ?? 0) > 0)) return []
 	return [accessMcpResource as unknown as ChatTool, MCP_LIST_RESOURCES_TOOL]
 }
 
-function mcpError(message: string): ToolResult {
-	return { content: `[MCP error] ${message}`, isError: true }
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error)
-}
-
-function requiredString(args: Record<string, unknown>, name: string): string {
-	const value = args[name]
-	if (typeof value !== "string" || value.length === 0) {
-		throw new Error(`'${name}' must be a non-empty string`)
+function parseResourceArgs(args: Record<string, unknown>): {
+	serverName: string
+	uri: string
+} {
+	const serverName = requiredMcpString(args, "server_name")
+	const uri = requiredMcpString(args, "uri")
+	if (uri.length > MAX_MCP_RESOURCE_URI_CHARS) {
+		throw new Error(
+			`'uri' exceeds its ${MAX_MCP_RESOURCE_URI_CHARS}-char bound`,
+		)
 	}
-	return value
+	if (!MCP_RESOURCE_URI_SCHEME.test(uri)) {
+		throw new Error("'uri' must be an absolute URI with a scheme")
+	}
+	return { serverName, uri }
 }
 
-async function readMcpResource(hub: McpResourceHub, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-	let serverName: string
-	let uri: string
+async function readMcpResource(
+	hub: McpResourceHub,
+	args: Record<string, unknown>,
+	ctx: ToolContext,
+): Promise<ToolResult> {
 	try {
-		serverName = requiredString(args, "server_name")
-		uri = requiredString(args, "uri")
-		if (uri.length > MAX_MCP_RESOURCE_URI_CHARS) {
-			throw new Error(`'uri' exceeds its ${MAX_MCP_RESOURCE_URI_CHARS}-char bound`)
-		}
-		if (!MCP_RESOURCE_URI_SCHEME.test(uri)) {
-			throw new Error(`'uri' must be an absolute URI with a scheme (e.g. "file:///path" or "server://name")`)
-		}
-	} catch (error) {
-		return mcpError(errorMessage(error))
-	}
-	try {
+		const { serverName, uri } = parseResourceArgs(args)
 		const text = await hub.readResource(serverName, uri, ctx.signal)
 		return { content: truncateMcpResourceText(text), isError: false }
 	} catch (error) {
-		return mcpError(errorMessage(error))
+		return mcpError(mcpErrorMessage(error))
 	}
 }
 
-async function listMcpResources(hub: McpResourceHub, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-	let serverName: string
-	try {
-		serverName = requiredString(args, "server_name")
-	} catch (error) {
-		return mcpError(errorMessage(error))
-	}
-	let resources: McpResourceLike[]
-	try {
-		resources = await hub.listResources(serverName, ctx.signal)
-	} catch (error) {
-		return mcpError(errorMessage(error))
-	}
-	return { content: JSON.stringify(resources, null, 2), isError: false }
+async function listMcpResources(
+	hub: McpResourceHub,
+	args: Record<string, unknown>,
+	ctx: ToolContext,
+): Promise<ToolResult> {
+	return runMcpServerList(args, (server) =>
+		hub.listResources(server, ctx.signal),
+	)
 }
 
 /**

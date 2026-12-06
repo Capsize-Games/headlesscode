@@ -42,6 +42,38 @@ export class ProvisionError extends Error {
 	}
 }
 
+/** Build git env with GitHub App token via http.extraheader (never argv). */
+export function githubAuthEnv(token: string): NodeJS.ProcessEnv {
+	const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString(
+		"base64",
+	)
+	const count = Number(process.env.GIT_CONFIG_COUNT ?? "0")
+	const idx = Number.isInteger(count) && count >= 0 ? count : 0
+	return {
+		...process.env,
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_CONFIG_COUNT: String(idx + 1),
+		[`GIT_CONFIG_KEY_${idx}`]: "http.https://github.com/.extraheader",
+		[`GIT_CONFIG_VALUE_${idx}`]: `Authorization: Basic ${basic}`,
+	}
+}
+
+/** Redact GitHub tokens and basic auth headers from error messages. */
+export function redactGitHubTokens(text: string, token?: string): string {
+	let out = text
+	if (token) {
+		out = out.split(token).join("[REDACTED]")
+		const b64 = Buffer.from(`x-access-token:${token}`, "utf8").toString(
+			"base64",
+		)
+		out = out.split(b64).join("[REDACTED]")
+	}
+	return out
+		.replace(/x-access-token:[^@\s]+@/g, "x-access-token:[REDACTED]@")
+		.replace(/\bgh[psou]_[A-Za-z0-9_]+\b/g, "[REDACTED]")
+		.replace(/Basic\s+[A-Za-z0-9+/=]{12,}/g, "Basic [REDACTED]")
+}
+
 function isDirEmpty(dir: string): boolean {
 	return fs.readdirSync(dir).length === 0
 }
@@ -80,29 +112,18 @@ export async function provisionRepo(options: ProvisionOptions): Promise<string> 
 		throw new ProvisionError("provisionRepo: no installation token provided")
 	}
 
-	// GitHub's documented pattern for App installation tokens:
-	//   git clone https://x-access-token:<token>@github.com/<owner>/<repo>.git
-	const authenticatedUrl = `https://x-access-token:${token}@github.com/${owner}/${repo}.git`
 	const cleanUrl = `https://github.com/${owner}/${repo}.git`
 
 	try {
-		await execFileP(gitBin, ["clone", "--quiet", authenticatedUrl, target], { timeout: 120_000 })
+		await execFileP(gitBin, ["clone", "--quiet", cleanUrl, target], {
+			env: githubAuthEnv(token),
+			timeout: 120_000,
+		})
 	} catch (err) {
+		const raw = err instanceof Error ? err.message : String(err)
 		throw new ProvisionError(
-			`provisionRepo: git clone failed for ${owner}/${repo}: ${err instanceof Error ? err.message : String(err)}`,
-			{ cause: err },
-		)
-	}
-
-	// Security: rewrite the remote to a plain URL immediately, so the token
-	// does not linger in <target>/.git/config for the life of the clone.
-	try {
-		await execFileP(gitBin, ["-C", target, "remote", "set-url", "origin", cleanUrl], { timeout: 30_000 })
-	} catch (err) {
-		throw new ProvisionError(
-			`provisionRepo: clone succeeded but failed to strip the token from the remote URL: ${
-				err instanceof Error ? err.message : String(err)
-			}`,
+			`provisionRepo: git clone failed for ${owner}/${repo}: ` +
+				redactGitHubTokens(raw, token),
 			{ cause: err },
 		)
 	}

@@ -28,8 +28,11 @@
  * still spawning, orphaning it past the call (issue #186).
  */
 
+import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
+import * as path from "node:path"
 
+import { listProjectEntries } from "../project-store.js"
 import { createHeadlessExecutor } from "../tools/executor.js"
 import type { ToolResult } from "../engine/types.js"
 
@@ -50,6 +53,12 @@ export interface ToolExecuteResult {
 	content: string
 }
 
+/** Optional workspace allowlist for `executeTool`. */
+export interface ToolExecuteOptions {
+	allowedRoots?: string[]
+	worktreeRoot?: string
+}
+
 /**
  * Run one tool call against `req.workspace` and return the executor result.
  *
@@ -58,19 +67,20 @@ export interface ToolExecuteResult {
  * a timed-out backgrounded `execute_command` child is hard-killed rather than
  * orphaned.
  */
-export async function executeTool(req: ToolExecuteRequest): Promise<ToolExecuteResult> {
+export async function executeTool(
+	req: ToolExecuteRequest,
+	options?: ToolExecuteOptions,
+): Promise<ToolExecuteResult> {
 	const err = validateToolExecuteRequest(req)
-	if (err) {
-		return { ok: false, isError: true, content: err }
+	if (err) return { ok: false, isError: true, content: err }
+	if (options?.allowedRoots && !isWorkspaceInRoots(req.workspace, options)) {
+		const msg = `workspace is not registered or allowed: ${req.workspace}`
+		return { ok: false, isError: true, content: msg }
 	}
 	const executor = createHeadlessExecutor(req.workspace)
 	try {
-		const result: ToolResult = await executor.execute(req.name, req.args)
-		return {
-			ok: !result.isError,
-			isError: result.isError,
-			content: result.content,
-		}
+		const r: ToolResult = await executor.execute(req.name, req.args)
+		return { ok: !r.isError, isError: r.isError, content: r.content }
 	} finally {
 		executor.dispose()
 	}
@@ -108,4 +118,83 @@ function pathIsAbsolute(p: string): boolean {
 		return true
 	}
 	return false
+}
+
+function canonicalDir(dirPath: string): string | null {
+	try {
+		const real = fs.realpathSync(dirPath)
+		return fs.statSync(real).isDirectory() ? real : null
+	} catch {
+		return null
+	}
+}
+
+function gitWorktreeMainRoot(dir: string): string | null {
+	try {
+		const out = execFileSync(
+			"git",
+			["-C", dir, "rev-parse", "--show-toplevel", "--git-common-dir"],
+			{ encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] },
+		).trim()
+		const lines = out.split("\n").map((l) => l.trim()).filter(Boolean)
+		if (lines.length < 2) return null
+		if (canonicalDir(lines[0]) !== dir) return null
+		const common = path.isAbsolute(lines[1])
+			? lines[1]
+			: path.resolve(dir, lines[1])
+		return canonicalDir(path.dirname(common))
+	} catch {
+		return null
+	}
+}
+
+function matchesAllowedRoot(
+	candidate: string,
+	mainRoot: string | null,
+	rootPath: string,
+): boolean {
+	const rootReal = canonicalDir(rootPath)
+	if (!rootReal) return false
+	if (candidate === rootReal) return true
+	if (path.dirname(candidate) === path.join(rootReal, ".worktrees")) {
+		return true
+	}
+	return mainRoot !== null && mainRoot === rootReal
+}
+
+/** Check `workspace` against explicit `allowedRoots` / `worktreeRoot`. */
+export function isWorkspaceInRoots(
+	workspace: string,
+	options: ToolExecuteOptions,
+): boolean {
+	const candidate = canonicalDir(workspace)
+	if (!candidate) return false
+	if (options.worktreeRoot) {
+		const wt = canonicalDir(options.worktreeRoot)
+		if (wt && path.dirname(candidate) === wt) return true
+	}
+	const roots = options.allowedRoots ?? []
+	const mainRoot = gitWorktreeMainRoot(candidate)
+	return roots.some((r) => matchesAllowedRoot(candidate, mainRoot, r))
+}
+
+/** Check `workspace` against `repo`, `worktreeRoot`, or registered projects. */
+export function isDashboardWorkspaceAllowed(
+	workspace: string,
+	repo?: string,
+	worktreeRoot?: string,
+): boolean {
+	if (
+		repo &&
+		isWorkspaceInRoots(workspace, { allowedRoots: [repo], worktreeRoot })
+	) {
+		return true
+	}
+	if (worktreeRoot && isWorkspaceInRoots(workspace, { worktreeRoot })) {
+		return true
+	}
+	const registered = listProjectEntries()
+		.filter((e) => e.registered && e.exists && e.path)
+		.map((e) => e.path as string)
+	return isWorkspaceInRoots(workspace, { allowedRoots: registered })
 }

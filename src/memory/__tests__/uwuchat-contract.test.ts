@@ -115,18 +115,16 @@ function restoreEnv(key: string, prev: string | undefined): void {
 }
 
 async function testBadJsonIsTyped(): Promise<void> {
-	const garbage: typeof fetch = (async () => new Response("<html>nope", {
-		status: 200,
-	})) as unknown as typeof fetch
-	const store = new UwUChatMemoryStore({ baseUrl: BASE, fetchImpl: garbage })
-	await assert.rejects(
-		() => store.queryRecall("proj", "q"),
-		(err) => {
-			assert.ok(err instanceof UwUChatMemoryError)
-			assert.match(err.message, /invalid JSON/)
-			return true
-		},
-	)
+	const badFetch = (async () =>
+		new Response("<html>nope", { status: 200 })) as unknown as typeof fetch
+	const store = new UwUChatMemoryStore({ baseUrl: BASE, fetchImpl: badFetch })
+	try {
+		await store.listFacts("proj")
+		assert.fail("expected UwUChatMemoryError")
+	} catch (err) {
+		assert.ok(err instanceof UwUChatMemoryError)
+		assert.match(err.message, /invalid JSON/)
+	}
 }
 
 // ─── Runner ──────────────────────────────────────────────────────────────────

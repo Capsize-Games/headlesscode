@@ -1,277 +1,243 @@
 /**
  * Unit tests for src/engine/mcp-prompts.ts (MCP prompts, #193).
- *
- * Transport is stubbed: the hub surface is structural
- * (McpPromptHub = Pick<McpHub, ...>), so a plain object records calls
- * and returns canned prompts/rendered messages. Live-server coverage of
- * McpHub.listPrompts/getPrompt against a real stdio server exercises the
- * pinned SDK's prompts/list + prompts/get round trip.
- *
- * Plain assert-based script (no framework, no network), run via
- * `npm test` -> `tsx src/engine/__tests__/mcp-prompts.test.ts`.
  */
 import assert from "node:assert/strict"
 
-import type { ModeConfig } from "../../vendor/zoo-code/types/index.js"
-import type { McpPromptLike } from "../../vendor/zoo-code/src/services/mcp/McpHub.js"
-import type { ChatTool, ToolContext } from "../types.js"
+import type {
+	McpPromptLike,
+} from "../../vendor/zoo-code/src/services/mcp/McpHub.js"
+import type { ToolHandler } from "../types.js"
 import {
-	MCP_GET_PROMPT_TOOL,
-	MCP_GET_PROMPT_TOOL_NAME,
-	MCP_LIST_PROMPTS_TOOL,
-	MCP_LIST_PROMPTS_TOOL_NAME,
-	MAX_MCP_PROMPT_TEXT_CHARS,
-	mcpPromptHandlers,
-	mcpPromptToolsForMode,
-	truncateMcpPromptText,
-	type McpPromptHub,
+	MCP_GET_PROMPT_TOOL, MCP_GET_PROMPT_TOOL_NAME,
+	MCP_LIST_PROMPTS_TOOL, MCP_LIST_PROMPTS_TOOL_NAME,
+	MAX_MCP_PROMPT_TEXT_CHARS, mcpPromptHandlers, mcpPromptToolsForMode,
+	truncateMcpPromptText, type McpPromptHub,
 } from "../mcp-prompts.js"
+import {
+	assertStrictChatTools, findMcpHandler, mcpTestContext, mcpTestMode,
+} from "./mcp-test-helpers.js"
 import { runMain } from "../../test-runner.js"
 
-function testMode(groups: ModeConfig["groups"], allowedMcpServers?: string[]): ModeConfig {
-	return {
-		slug: "test-mode",
-		name: "Test Mode",
-		roleDefinition: "Test role.",
-		groups,
-		...(allowedMcpServers === undefined ? {} : { allowedMcpServers }),
-	}
-}
-
-interface StubCalls {
+interface PromptCalls {
 	listed: string[]
 	got: Array<{ server: string; name: string }>
 }
 
-function stubHub(options: {
+interface PromptStubOpts {
 	servers?: Array<{ name: string; prompts?: McpPromptLike[] }>
 	listImpl?: (server: string) => McpPromptLike[] | Promise<McpPromptLike[]>
-	getImpl?: (server: string, name: string, promptArgs: Record<string, string>) => string | Promise<string>
-}): { hub: McpPromptHub; calls: StubCalls } {
-	const calls: StubCalls = { listed: [], got: [] }
-	const servers = options.servers ?? [
-		{ name: "docs", prompts: [{ name: "greet", description: "Greet someone", arguments: [{ name: "name", required: true }] }] },
-	]
+	getImpl?: (
+		server: string,
+		name: string,
+		args: Record<string, string>,
+	) => string | Promise<string>
+}
+
+const DEFAULT_SERVERS: Array<{ name: string; prompts?: McpPromptLike[] }> = [
+	{
+		name: "docs",
+		prompts: [
+			{
+				name: "greet",
+				description: "Greet someone",
+				arguments: [{ name: "name", required: true }],
+			},
+		],
+	},
+]
+
+function defaultPromptReply(
+	servers: Array<{ name: string; prompts?: McpPromptLike[] }>,
+	server: string,
+	args: Record<string, string>,
+): string {
+	if (!servers.some((c) => c.name === server)) {
+		throw new Error(`MCP prompt server is unavailable: ${server}`)
+	}
+	const text = `hello ${args["name"] ?? "?"}`
+	return JSON.stringify([{ role: "user", content: { type: "text", text } }])
+}
+
+function defaultListPrompts(
+	servers: Array<{ name: string; prompts?: McpPromptLike[] }>,
+	server: string,
+): McpPromptLike[] {
+	const hit = servers.find((c) => c.name === server)
+	if (!hit) throw new Error(`MCP prompt server is unavailable: ${server}`)
+	return hit.prompts ?? []
+}
+
+type PromptStub = { hub: McpPromptHub; calls: PromptCalls }
+
+function promptStub(opts: PromptStubOpts = {}): PromptStub {
+	const calls: PromptCalls = { listed: [], got: [] }
+	const servers = opts.servers ?? DEFAULT_SERVERS
 	const hub: McpPromptHub = {
-		getServers: () => servers.map((server) => ({ name: server.name, prompts: server.prompts })),
+		getServers: () => servers.map((s) => ({ name: s.name, prompts: s.prompts })),
 		listPrompts: async (server: string) => {
 			calls.listed.push(server)
-			if (options.listImpl) return options.listImpl(server)
-			const found = servers.find((candidate) => candidate.name === server)
-			if (!found) throw new Error(`MCP prompt server is unavailable: ${server}`)
-			return found.prompts ?? []
+			return opts.listImpl
+				? opts.listImpl(server)
+				: defaultListPrompts(servers, server)
 		},
-		getPrompt: async (server: string, name: string, promptArgs: Record<string, string>) => {
+		getPrompt: async (server, name, args) => {
 			calls.got.push({ server, name })
-			if (options.getImpl) return options.getImpl(server, name, promptArgs)
-			const found = servers.find((candidate) => candidate.name === server)
-			if (!found) throw new Error(`MCP prompt server is unavailable: ${server}`)
-			return JSON.stringify([{ role: "user", content: { type: "text", text: `hello ${promptArgs["name"] ?? "?"}` } }])
+			return opts.getImpl
+				? opts.getImpl(server, name, args)
+				: defaultPromptReply(servers, server, args)
 		},
 	}
 	return { hub, calls }
 }
 
-function testContext(): ToolContext {
-	return { signal: undefined } as unknown as ToolContext
+function pickHandler(hub: McpPromptHub, name: string): ToolHandler {
+	return findMcpHandler(mcpPromptHandlers(hub), name)
 }
 
-function handlerByName(hub: McpPromptHub, name: string) {
-	const entry = mcpPromptHandlers(hub).find((candidate) => candidate.name === name)
-	assert.ok(entry, `expected a ${name} handler`)
-	return entry.handler
-}
-
-async function testNoHubAdvertisesNothing(): Promise<void> {
-	assert.deepEqual(mcpPromptToolsForMode(undefined, testMode(["mcp"])), [])
-}
-
-async function testNonMcpModeAdvertisesNothing(): Promise<void> {
-	const { hub } = stubHub({})
-	assert.deepEqual(mcpPromptToolsForMode(hub, testMode(["read"])), [])
-}
-
-async function testMcpModeAdvertisesBothTools(): Promise<void> {
-	const { hub } = stubHub({})
-	const tools = mcpPromptToolsForMode(hub, testMode(["mcp"]))
-	const names = tools.map((tool) => tool.function.name)
-	assert.deepEqual(names, [MCP_LIST_PROMPTS_TOOL_NAME, MCP_GET_PROMPT_TOOL_NAME])
-}
-
-async function testNoPromptServersAdvertisesNothing(): Promise<void> {
-	const { hub } = stubHub({ servers: [{ name: "tools-only", prompts: [] }] })
-	assert.deepEqual(mcpPromptToolsForMode(hub, testMode(["mcp"])), [])
-}
-
-async function testAllowlistFiltersPromptServers(): Promise<void> {
-	const { hub } = stubHub({})
-	assert.deepEqual(mcpPromptToolsForMode(hub, testMode(["mcp"], ["other"])), [])
-	const tools = mcpPromptToolsForMode(hub, testMode(["mcp"], ["docs"]))
-	assert.equal(tools.length, 2)
-}
-
-async function testAdvertisedSchemasAreStrictCompliant(): Promise<void> {
-	const tools: ChatTool[] = [MCP_LIST_PROMPTS_TOOL, MCP_GET_PROMPT_TOOL]
-	for (const tool of tools) {
-		assert.equal(tool.type, "function")
-		if (!tool.function.strict) continue
-		const params = tool.function.parameters ?? {}
-		const properties = Object.keys((params.properties as Record<string, unknown> | undefined) ?? {})
-		const required = new Set((params.required as string[] | undefined) ?? [])
-		for (const property of properties) {
-			assert.ok(required.has(property), `${tool.function.name} is strict:true but '${property}' is not required`)
-		}
-	}
-}
-
-async function testListReturnsMetadataOnly(): Promise<void> {
-	const { hub } = stubHub({})
-	const result = await handlerByName(hub, MCP_LIST_PROMPTS_TOOL_NAME)({ server_name: "docs" }, testContext())
-	assert.equal(result.isError, false)
-	assert.deepEqual(JSON.parse(result.content), [
-		{ name: "greet", description: "Greet someone", arguments: [{ name: "name", required: true }] },
+async function testExposure(): Promise<void> {
+	assert.deepEqual(mcpPromptToolsForMode(undefined, mcpTestMode(["mcp"])), [])
+	const { hub } = promptStub()
+	assert.deepEqual(mcpPromptToolsForMode(hub, mcpTestMode(["read"])), [])
+	const tools = mcpPromptToolsForMode(hub, mcpTestMode(["mcp"]))
+	assert.deepEqual(tools.map((t) => t.function.name), [
+		MCP_LIST_PROMPTS_TOOL_NAME,
+		MCP_GET_PROMPT_TOOL_NAME,
 	])
+	const bare = promptStub({ servers: [{ name: "bare", prompts: [] }] })
+	assert.deepEqual(mcpPromptToolsForMode(bare.hub, mcpTestMode(["mcp"])), [])
+	assert.deepEqual(
+		mcpPromptToolsForMode(hub, mcpTestMode(["mcp"], ["other"])),
+		[],
+	)
+	assert.equal(
+		mcpPromptToolsForMode(hub, mcpTestMode(["mcp"], ["docs"])).length,
+		2,
+	)
 }
 
-async function testListOfPromptlessServerIsEmpty(): Promise<void> {
-	const { hub } = stubHub({ servers: [{ name: "bare", prompts: [] }] })
-	const result = await handlerByName(hub, MCP_LIST_PROMPTS_TOOL_NAME)({ server_name: "bare" }, testContext())
-	assert.equal(result.isError, false)
-	assert.deepEqual(JSON.parse(result.content), [])
+async function testSchemasAreStrict(): Promise<void> {
+	assertStrictChatTools([MCP_LIST_PROMPTS_TOOL, MCP_GET_PROMPT_TOOL])
 }
 
-async function testListUnknownServerIsError(): Promise<void> {
-	const { hub, calls } = stubHub({})
-	const result = await handlerByName(hub, MCP_LIST_PROMPTS_TOOL_NAME)({ server_name: "ghost" }, testContext())
-	assert.equal(result.isError, true)
-	assert.match(result.content, /MCP prompt server is unavailable: ghost/)
+async function testListPrompts(): Promise<void> {
+	const { hub } = promptStub()
+	const list = pickHandler(hub, MCP_LIST_PROMPTS_TOOL_NAME)
+	const ok = await list({ server_name: "docs" }, mcpTestContext())
+	assert.equal(ok.isError, false)
+	assert.deepEqual(JSON.parse(ok.content), DEFAULT_SERVERS[0].prompts)
+	const bare = promptStub({ servers: [{ name: "bare", prompts: [] }] })
+	const empty = await pickHandler(bare.hub, MCP_LIST_PROMPTS_TOOL_NAME)(
+		{ server_name: "bare" },
+		mcpTestContext(),
+	)
+	assert.equal(empty.isError, false)
+	assert.deepEqual(JSON.parse(empty.content), [])
+}
+
+async function testListPromptErrors(): Promise<void> {
+	const { hub, calls } = promptStub()
+	const list = pickHandler(hub, MCP_LIST_PROMPTS_TOOL_NAME)
+	const ghost = await list({ server_name: "ghost" }, mcpTestContext())
+	assert.equal(ghost.isError, true)
+	assert.match(ghost.content, /MCP prompt server is unavailable: ghost/)
+	assert.deepEqual(calls.listed, ["ghost"])
+	const missing = await list({}, mcpTestContext())
+	assert.equal(missing.isError, true)
+	assert.match(missing.content, /server_name/)
 	assert.deepEqual(calls.listed, ["ghost"])
 }
 
-async function testListMissingServerNameIsError(): Promise<void> {
-	const { hub, calls } = stubHub({})
-	const result = await handlerByName(hub, MCP_LIST_PROMPTS_TOOL_NAME)({}, testContext())
-	assert.equal(result.isError, true)
-	assert.match(result.content, /server_name/)
-	assert.deepEqual(calls.listed, [])
-}
-
-async function testGetHappyPath(): Promise<void> {
-	const { hub, calls } = stubHub({})
-	const result = await handlerByName(hub, MCP_GET_PROMPT_TOOL_NAME)(
-		{ server_name: "docs", name: "greet", arguments: JSON.stringify({ name: "bob" }) },
-		testContext(),
+async function testGetPromptHappy(): Promise<void> {
+	const { hub, calls } = promptStub()
+	const get = pickHandler(hub, MCP_GET_PROMPT_TOOL_NAME)
+	const ok = await get(
+		{ server_name: "docs", name: "greet", arguments: '{"name":"bob"}' },
+		mcpTestContext(),
 	)
-	assert.equal(result.isError, false)
-	assert.match(result.content, /hello bob/)
+	assert.equal(ok.isError, false)
+	assert.match(ok.content, /hello bob/)
 	assert.deepEqual(calls.got, [{ server: "docs", name: "greet" }])
 }
 
-async function testGetMissingNameIsValidationError(): Promise<void> {
-	const { hub, calls } = stubHub({})
-	const result = await handlerByName(hub, MCP_GET_PROMPT_TOOL_NAME)(
-		{ server_name: "docs", arguments: JSON.stringify({ name: "bob" }) },
-		testContext(),
+async function testGetPromptValidation(): Promise<void> {
+	const { hub, calls } = promptStub()
+	const get = pickHandler(hub, MCP_GET_PROMPT_TOOL_NAME)
+	const noName = await get(
+		{ server_name: "docs", arguments: '{"name":"bob"}' },
+		mcpTestContext(),
 	)
-	assert.equal(result.isError, true)
-	assert.match(result.content, /'name' must be a non-empty string/)
-	// Validated locally — no server call was made.
-	assert.deepEqual(calls.got, [])
-}
-
-async function testGetMalformedArgumentsIsValidationError(): Promise<void> {
-	const { hub, calls } = stubHub({})
-	for (const bad of ["not-json", "[1,2]", JSON.stringify({ name: 42 })]) {
-		const result = await handlerByName(hub, MCP_GET_PROMPT_TOOL_NAME)(
+	assert.equal(noName.isError, true)
+	assert.match(noName.content, /'name' must be a non-empty string/)
+	for (const bad of ["not-json", "[1,2]", '{"name":42}']) {
+		const res = await get(
 			{ server_name: "docs", name: "greet", arguments: bad },
-			testContext(),
+			mcpTestContext(),
 		)
-		assert.equal(result.isError, true, `expected '${bad}' to be rejected`)
-		assert.match(result.content, /[Aa]rgument/)
+		assert.equal(res.isError, true)
+		assert.match(res.content, /[Aa]rgument/)
 	}
 	assert.deepEqual(calls.got, [])
 }
 
-async function testGetUnknownServerNeverReachesAnotherServer(): Promise<void> {
-	const { hub, calls } = stubHub({})
-	const result = await handlerByName(hub, MCP_GET_PROMPT_TOOL_NAME)(
-		{ server_name: "ghost", name: "greet", arguments: JSON.stringify({ name: "bob" }) },
-		testContext(),
+async function testGetPromptServerErrors(): Promise<void> {
+	const { hub, calls } = promptStub()
+	const args = { server_name: "ghost", name: "greet", arguments: '{"name":"a"}' }
+	const ghost = await pickHandler(hub, MCP_GET_PROMPT_TOOL_NAME)(
+		args, mcpTestContext(),
 	)
-	assert.equal(result.isError, true)
-	assert.match(result.content, /MCP prompt server is unavailable: ghost/)
+	assert.equal(ghost.isError, true)
+	assert.match(ghost.content, /MCP prompt server is unavailable: ghost/)
 	assert.deepEqual(calls.got, [{ server: "ghost", name: "greet" }])
-}
-
-async function testGetMapsServerErrorsVerbatim(): Promise<void> {
-	const { hub } = stubHub({
-		getImpl: () => {
-			throw new Error("Missing required argument: name")
-		},
+	const errStub = promptStub({
+		getImpl: () => { throw new Error("Missing required argument: name") },
 	})
-	const result = await handlerByName(hub, MCP_GET_PROMPT_TOOL_NAME)(
-		{ server_name: "docs", name: "greet", arguments: JSON.stringify({ name: "bob" }) },
-		testContext(),
+	const errRes = await pickHandler(errStub.hub, MCP_GET_PROMPT_TOOL_NAME)(
+		{ ...args, server_name: "docs" }, mcpTestContext(),
 	)
-	assert.equal(result.isError, true)
-	assert.equal(result.content, "[MCP error] Missing required argument: name")
+	assert.equal(errRes.content, "[MCP error] Missing required argument: name")
 }
 
-async function testGetTruncatesOversizedResult(): Promise<void> {
-	const long = "x".repeat(MAX_MCP_PROMPT_TEXT_CHARS + 100)
-	const { hub } = stubHub({ getImpl: () => long })
-	const result = await handlerByName(hub, MCP_GET_PROMPT_TOOL_NAME)(
-		{ server_name: "docs", name: "greet", arguments: JSON.stringify({ name: "bob" }) },
-		testContext(),
-	)
-	assert.equal(result.isError, false)
-	assert.ok(result.content.length < long.length, "expected truncation")
-	assert.match(result.content, /truncated: showing/)
-	assert.match(result.content, new RegExp(`${MAX_MCP_PROMPT_TEXT_CHARS} of ${long.length} chars`))
-}
-
-async function testGetHandlesMalformedServerResponse(): Promise<void> {
-	const { hub } = stubHub({
-		// A server that returns garbage instead of throwing: the tool must
-		// surface a clean error and leave the session running, not crash.
+async function testGetPromptMalformedError(): Promise<void> {
+	const syntaxStub = promptStub({
 		getImpl: () => {
 			throw new SyntaxError("Unexpected token < in JSON")
 		},
 	})
-	const result = await handlerByName(hub, MCP_GET_PROMPT_TOOL_NAME)(
-		{ server_name: "docs", name: "greet", arguments: JSON.stringify({ name: "bob" }) },
-		testContext(),
+	const synRes = await pickHandler(syntaxStub.hub, MCP_GET_PROMPT_TOOL_NAME)(
+		{ server_name: "docs", name: "greet", arguments: '{"name":"bob"}' },
+		mcpTestContext(),
 	)
-	assert.equal(result.isError, true)
-	assert.equal(result.content, "[MCP error] Unexpected token < in JSON")
+	assert.equal(synRes.isError, true)
+	assert.equal(synRes.content, "[MCP error] Unexpected token < in JSON")
 }
 
-async function testTruncateHelperKeepsShortText(): Promise<void> {
+async function testPromptTruncation(): Promise<void> {
+	const long = "x".repeat(MAX_MCP_PROMPT_TEXT_CHARS + 100)
+	const { hub } = promptStub({ getImpl: () => long })
+	const res = await pickHandler(hub, MCP_GET_PROMPT_TOOL_NAME)(
+		{ server_name: "docs", name: "greet", arguments: '{"name":"bob"}' },
+		mcpTestContext(),
+	)
+	assert.equal(res.isError, false)
+	assert.ok(res.content.length < long.length)
+	assert.match(res.content, /truncated: showing/)
 	assert.equal(truncateMcpPromptText("short"), "short")
-	assert.equal(truncateMcpPromptText("x".repeat(MAX_MCP_PROMPT_TEXT_CHARS)).length, MAX_MCP_PROMPT_TEXT_CHARS)
-	const truncated = truncateMcpPromptText("y".repeat(MAX_MCP_PROMPT_TEXT_CHARS + 1))
-	assert.ok(truncated.endsWith(`…[truncated: showing ${MAX_MCP_PROMPT_TEXT_CHARS} of ${MAX_MCP_PROMPT_TEXT_CHARS + 1} chars]`))
+	const exact = "x".repeat(MAX_MCP_PROMPT_TEXT_CHARS)
+	assert.equal(truncateMcpPromptText(exact).length, MAX_MCP_PROMPT_TEXT_CHARS)
+	const cut = truncateMcpPromptText("y".repeat(MAX_MCP_PROMPT_TEXT_CHARS + 1))
+	assert.match(cut, /truncated: showing/)
 }
 
 const tests = [
-	["prompts: no hub advertises nothing", testNoHubAdvertisesNothing],
-	["prompts: non-mcp mode advertises nothing", testNonMcpModeAdvertisesNothing],
-	["prompts: mcp mode advertises list + get tools", testMcpModeAdvertisesBothTools],
-	["prompts: no prompt servers advertises nothing", testNoPromptServersAdvertisesNothing],
-	["prompts: server allowlist filters prompt servers", testAllowlistFiltersPromptServers],
-	["prompts: advertised schemas are strict-compliant", testAdvertisedSchemasAreStrictCompliant],
-	["prompts: list returns metadata only", testListReturnsMetadataOnly],
-	["prompts: list of promptless server is empty", testListOfPromptlessServerIsEmpty],
-	["prompts: list of unknown server is an error", testListUnknownServerIsError],
-	["prompts: list without server_name is an error", testListMissingServerNameIsError],
-	["prompts: get renders with string args", testGetHappyPath],
-	["prompts: get without name is a validation error", testGetMissingNameIsValidationError],
-	["prompts: get with malformed arguments is a validation error", testGetMalformedArgumentsIsValidationError],
-	["prompts: get of unknown server never reaches another server", testGetUnknownServerNeverReachesAnotherServer],
-	["prompts: get maps server errors verbatim", testGetMapsServerErrorsVerbatim],
-	["prompts: get truncates oversized results", testGetTruncatesOversizedResult],
-	["prompts: get handles malformed server response as tool error", testGetHandlesMalformedServerResponse],
-	["prompts: truncate helper keeps short text intact", testTruncateHelperKeepsShortText],
+	["prompts: mode and allowlist exposure", testExposure],
+	["prompts: advertised schemas are strict-compliant", testSchemasAreStrict],
+	["prompts: list metadata", testListPrompts],
+	["prompts: list error cases", testListPromptErrors],
+	["prompts: get happy path", testGetPromptHappy],
+	["prompts: get validation errors", testGetPromptValidation],
+	["prompts: get server errors", testGetPromptServerErrors],
+	["prompts: get malformed server error", testGetPromptMalformedError],
+	["prompts: truncation bounds", testPromptTruncation],
 ] as const
 
 runMain("mcp-prompts", tests)

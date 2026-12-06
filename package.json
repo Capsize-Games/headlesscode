@@ -75,7 +75,7 @@
 		"check-standards": "node scripts/check-code-standards.mjs",
 		"check-architecture": "tsx scripts/check-architecture.mjs",
 		"check-version": "node scripts/check-version-sync.mjs",
-		"prepublishOnly": "npm ci && npm test"
+		"prepublishOnly": "npm run typecheck && npm test"
 	},
 	"dependencies": {
 		"@aws-sdk/client-s3": "^3.1142.0",

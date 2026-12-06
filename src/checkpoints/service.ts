@@ -51,6 +51,7 @@
 
 import * as path from "node:path"
 
+import { assertContainedPath, isSafeSessionId } from "../engine/events.js"
 import { ensureCheckpointMigration, projectStoreRoot } from "../project-store.js"
 import { ShadowCheckpointService } from "../vendor/zoo-code/src/services/checkpoints/ShadowCheckpointService.js"
 import type { CheckpointDiff, CheckpointResult } from "../vendor/zoo-code/src/services/checkpoints/types.js"
@@ -103,11 +104,20 @@ function isSameOrInside(parent: string, child: string): boolean {
  * match the vendored subclass's directory-layout convention
  * (`shadowDir/tasks/<taskId>/checkpoints`).
  */
+function shadowRepoDir(checkpointDir: string, taskId: string): string {
+	if (!isSafeSessionId(taskId)) {
+		throw new Error(`Invalid taskId: ${taskId}`)
+	}
+	const tasksRoot = path.join(path.resolve(checkpointDir), "tasks")
+	const target = path.join(tasksRoot, taskId, "checkpoints")
+	return assertContainedPath(tasksRoot, target, "taskId")
+}
+
 class RepoPerTaskCheckpointServiceWithLog extends ShadowCheckpointService {
 	static create({ taskId, workspaceRoot, checkpointDir, log }: Required<CreateCheckpointServiceOptions>) {
 		return new RepoPerTaskCheckpointServiceWithLog(
 			taskId,
-			path.join(checkpointDir, "tasks", taskId, "checkpoints"),
+			shadowRepoDir(checkpointDir, taskId),
 			workspaceRoot,
 			log,
 		)
@@ -207,7 +217,7 @@ export class CheckpointService {
  */
 export function createCheckpointService(options: CreateCheckpointServiceOptions): CheckpointService {
 	const checkpointDir = options.checkpointDir ?? defaultCheckpointDir()
-
+	shadowRepoDir(checkpointDir, options.taskId)
 	if (isSameOrInside(options.workspaceRoot, checkpointDir)) {
 		throw new Error(
 			`Checkpoint dir '${checkpointDir}' is inside the workspace it tracks ('${options.workspaceRoot}'). ` +
@@ -217,7 +227,6 @@ export function createCheckpointService(options: CreateCheckpointServiceOptions)
 				`(${defaultCheckpointDir()}).`,
 		)
 	}
-
 	return new CheckpointService({
 		taskId: options.taskId,
 		workspaceRoot: options.workspaceRoot,

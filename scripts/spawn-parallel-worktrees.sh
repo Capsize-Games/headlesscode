@@ -444,6 +444,10 @@ for spec in "$@"; do
         echo "spawn-parallel-worktrees: malformed spec '$spec' (expected <name>:<offset>:<task-file>)" >&2
         exit 1
     fi
+    if [[ ! "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || [ "$name" = "." ] || [ "$name" = ".." ]; then
+        echo "spawn-parallel-worktrees: invalid worktree name '$name' (expected ^[a-zA-Z0-9._-]+$, not . or ..)" >&2
+        exit 1
+    fi
 
     if [ -n "$task_file" ] && [ ! -f "$REPO_ROOT/$task_file" ]; then
         echo "ERROR: task file '$task_file' not found relative to $REPO_ROOT" >&2
@@ -549,32 +553,26 @@ for spec in "$@"; do
 
     # ── Record "spawned" in the orchestrator state before launching ─────────
     issues="$(issue_numbers_from_task_file "$task_file" 2>/dev/null || true)"
-    issues_json="["
-    sep=""
-    for n in $issues; do
-        issues_json="${issues_json}${sep}${n}"
-        sep=","
-    done
-    issues_json="${issues_json}]"
-
     spawned_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     patch_file="$(mktemp)"
-    cat > "$patch_file" <<EOF
-{
-  "groups": [
-    {
-      "name": "$name",
-      "worktree": ".worktrees/$name",
-      "branch": "$branch",
-      "issues": $issues_json,
-      "task_file": "$task_file",
-      "status": "spawned",
-      "spawned": "$spawned_ts",
-      "last_activity": { "note": "worktree created; harness worker launching" }
-    }
-  ]
-}
-EOF
+    node -e '
+const fs = require("node:fs");
+const [outPath, name, branch, taskFile, spawnedTs, issuesRaw] = process.argv.slice(1);
+const issues = issuesRaw ? issuesRaw.trim().split(/\s+/).filter(Boolean).map(Number) : [];
+const patch = {
+  groups: [{
+    name,
+    worktree: `.worktrees/${name}`,
+    branch,
+    issues,
+    task_file: taskFile,
+    status: "spawned",
+    spawned: spawnedTs,
+    last_activity: { note: "worktree created; harness worker launching" },
+  }],
+};
+fs.writeFileSync(outPath, JSON.stringify(patch, null, 2) + "\n", "utf8");
+' "$patch_file" "$name" "$branch" "$task_file" "$spawned_ts" "$issues"
     # "replace": this is the FIRST patch for this group name in this round —
     # wholesale-replace rather than merge, so a reused worktree slot never
     # inherits a previous round's review_verdict/qa/cost_recorded/etc. (see
@@ -631,29 +629,24 @@ EOF
     # ── Record "running" now that the worker is up ──────────────────────────
     # plan_first is only recorded when the plan-first phase was actually
     # requested (PLAN_FIRST set); a plain round never gets the field.
-    PLAN_FIRST_PATCH=""
-    if [ -n "$PLAN_FIRST" ]; then
-        if [ "$plan_status" = "ok" ]; then
-            PLAN_FIRST_PATCH="      \"plan_first\": { \"mode\": \"$PLAN_FIRST_MODE\", \"status\": \"ok\", \"report\": \"PLAN.md\" },"
-        else
-            PLAN_FIRST_PATCH="      \"plan_first\": { \"mode\": \"$PLAN_FIRST_MODE\", \"status\": \"$plan_status\" },"
-        fi
-    fi
     patch_file="$(mktemp)"
-    cat > "$patch_file" <<EOF
-{
-  "groups": [
-    {
-      "name": "$name",
-      "status": "running",
-      "executor": "$AGENT_EXECUTOR",
-$MUSE_MODEL_PATCH
-$PLAN_FIRST_PATCH
-      "last_activity": { "note": "harness worker launched (pid $WORKER_PID, mode $ORCH_MODE)" }
-    }
-  ]
+    node -e '
+const fs = require("node:fs");
+const [outPath, name, executor, museModel, planFirst, planMode, planStatus, workerPid, orchMode] = process.argv.slice(1);
+const group = {
+  name,
+  status: "running",
+  executor,
+  last_activity: { note: `harness worker launched (pid ${workerPid}, mode ${orchMode})` },
+};
+if (museModel) group.museModel = museModel;
+if (planFirst) {
+  group.plan_first = planStatus === "ok"
+    ? { mode: planMode, status: "ok", report: "PLAN.md" }
+    : { mode: planMode, status: planStatus };
 }
-EOF
+fs.writeFileSync(outPath, JSON.stringify({ groups: [group] }, null, 2) + "\n", "utf8");
+' "$patch_file" "$name" "$AGENT_EXECUTOR" "${MUSE_MODEL:-}" "${PLAN_FIRST:-}" "${PLAN_FIRST_MODE:-}" "$plan_status" "$WORKER_PID" "$ORCH_MODE"
     merge_state "$STATE_FILE" "$patch_file"
     rm -f "$patch_file"
 

@@ -144,16 +144,15 @@ if [ ! -f "$SCRIPT_ABS" ]; then
 fi
 
 # ── 2. Deployment summary (via the TS helper) ────────────────────────────────
-NOTES_ARG=""
+GATE_CMD=(node --import tsx "$HARNESS_ROOT/src/deploy/gate-cli.ts" --repo "$REPO" --batch "$BATCH")
 if [ -n "$NOTES" ]; then
-    NOTES_ARG="--notes '$NOTES'"
+    GATE_CMD+=(--notes "$NOTES")
 fi
 
 GATE_OUT="$(mktemp /tmp/headlesscode-deploy-gate-XXXXXX.out)"
-GATE_CLI="node --import tsx '$HARNESS_ROOT/src/deploy/gate-cli.ts'"
 
 set +e
-( eval "cd '$HARNESS_ROOT' && $GATE_CLI --repo '$REPO' --batch '$BATCH' $NOTES_ARG" ) >"$GATE_OUT" 2>&1
+( cd "$HARNESS_ROOT" && "${GATE_CMD[@]}" ) >"$GATE_OUT" 2>&1
 GATE_EXIT=$?
 set -e
 if [ "$GATE_EXIT" -ne 0 ]; then

@@ -12,9 +12,8 @@
  */
 import assert from "node:assert/strict"
 
-import type { ModeConfig } from "../../vendor/zoo-code/types/index.js"
 import type { McpResourceLike } from "../../vendor/zoo-code/src/services/mcp/McpHub.js"
-import type { ChatTool, ToolContext } from "../types.js"
+import type { ChatTool, ToolContext, ToolHandler } from "../types.js"
 import {
 	MCP_ACCESS_RESOURCE_TOOL_NAME,
 	MCP_LIST_RESOURCES_TOOL_NAME,
@@ -26,17 +25,13 @@ import {
 	truncateMcpResourceText,
 	type McpResourceHub,
 } from "../mcp-resources.js"
+import {
+	assertStrictChatTools,
+	findMcpHandler,
+	mcpTestContext,
+	mcpTestMode,
+} from "./mcp-test-helpers.js"
 import { runMain } from "../../test-runner.js"
-
-function testMode(groups: ModeConfig["groups"], allowedMcpServers?: string[]): ModeConfig {
-	return {
-		slug: "test-mode",
-		name: "Test Mode",
-		roleDefinition: "Test role.",
-		groups,
-		...(allowedMcpServers === undefined ? {} : { allowedMcpServers }),
-	}
-}
 
 interface StubCalls {
 	listed: string[]
@@ -71,58 +66,58 @@ function stubHub(options: {
 }
 
 function testContext(): ToolContext {
-	return { signal: undefined } as unknown as ToolContext
+	return mcpTestContext()
 }
 
-function handlerByName(hub: McpResourceHub, name: string) {
-	const entry = mcpResourceHandlers(hub).find((candidate) => candidate.name === name)
-	assert.ok(entry, `expected a ${name} handler`)
-	return entry.handler
+function handlerByName(hub: McpResourceHub, name: string): ToolHandler {
+	return findMcpHandler(mcpResourceHandlers(hub), name)
 }
 
 async function testNoHubAdvertisesNothing(): Promise<void> {
-	assert.deepEqual(mcpResourceToolsForMode(undefined, testMode(["mcp"])), [])
+	assert.deepEqual(mcpResourceToolsForMode(undefined, mcpTestMode(["mcp"])), [])
 }
 
 async function testNonMcpModeAdvertisesNothing(): Promise<void> {
 	const { hub } = stubHub({})
-	assert.deepEqual(mcpResourceToolsForMode(hub, testMode(["read"])), [])
+	assert.deepEqual(mcpResourceToolsForMode(hub, mcpTestMode(["read"])), [])
 }
 
 async function testMcpModeAdvertisesBothTools(): Promise<void> {
 	const { hub } = stubHub({})
-	const tools = mcpResourceToolsForMode(hub, testMode(["mcp"]))
+	const tools = mcpResourceToolsForMode(hub, mcpTestMode(["mcp"]))
 	const names = tools.map((tool) => tool.function.name)
-	assert.deepEqual(names, [MCP_ACCESS_RESOURCE_TOOL_NAME, "mcp_list_resources"])
+	assert.deepEqual(names, [
+		MCP_ACCESS_RESOURCE_TOOL_NAME,
+		"mcp_list_resources",
+	])
 }
 
 async function testNoResourceServersAdvertisesNothing(): Promise<void> {
 	const { hub } = stubHub({ servers: [{ name: "tools-only", resources: [] }] })
-	assert.deepEqual(mcpResourceToolsForMode(hub, testMode(["mcp"])), [])
+	assert.deepEqual(mcpResourceToolsForMode(hub, mcpTestMode(["mcp"])), [])
 }
 
 async function testAllowlistFiltersResourceServers(): Promise<void> {
 	const { hub } = stubHub({
-		servers: [{ name: "files", resources: [{ uri: "file:///a.md", name: "a" }] }],
+		servers: [
+			{ name: "files", resources: [{ uri: "file:///a.md", name: "a" }] },
+		],
 	})
-	assert.deepEqual(mcpResourceToolsForMode(hub, testMode(["mcp"], ["other"])), [])
-	const tools = mcpResourceToolsForMode(hub, testMode(["mcp"], ["files"]))
+	assert.deepEqual(
+		mcpResourceToolsForMode(hub, mcpTestMode(["mcp"], ["other"])),
+		[],
+	)
+	const tools = mcpResourceToolsForMode(hub, mcpTestMode(["mcp"], ["files"]))
 	assert.equal(tools.length, 2)
 }
 
 async function testAdvertisedSchemasAreStrictCompliant(): Promise<void> {
 	const { hub } = stubHub({})
-	const tools: ChatTool[] = [...mcpResourceToolsForMode(hub, testMode(["mcp"])), MCP_LIST_RESOURCES_TOOL]
-	for (const tool of tools) {
-		assert.equal(tool.type, "function")
-		if (!tool.function.strict) continue
-		const params = tool.function.parameters ?? {}
-		const properties = Object.keys((params.properties as Record<string, unknown> | undefined) ?? {})
-		const required = new Set((params.required as string[] | undefined) ?? [])
-		for (const property of properties) {
-			assert.ok(required.has(property), `${tool.function.name} is strict:true but '${property}' is not required`)
-		}
-	}
+	const tools: ChatTool[] = [
+		...mcpResourceToolsForMode(hub, mcpTestMode(["mcp"])),
+		MCP_LIST_RESOURCES_TOOL,
+	]
+	assertStrictChatTools(tools)
 }
 
 async function testListReturnsJsonDescriptors(): Promise<void> {
