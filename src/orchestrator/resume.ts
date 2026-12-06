@@ -34,6 +34,7 @@ import * as path from "node:path"
 import { createArgCursor } from "./arg-cursor.js"
 import {
 	handleIterationExhaustion,
+	canAutoContinue,
 	handleQaSessionError,
 	handleQaVerdict,
 	handleReviewSessionError,
@@ -322,6 +323,7 @@ Options:
   --issue <n>             Resume the group(s) handling issue <n>
   --pr <n>                Resume the group(s) for PR <n> (state pr or branch match)
   --group <name>          Resume the group named <name> (e.g. w1)
+  --retry-group           Alias of --retry-failed
   --review-mode <slug>    Review session mode (default: deepseek-reviewer)
   --no-review             Skip the review step (QA/cost only)
   --qa                    Run a headless QA session after a clean review
@@ -333,6 +335,19 @@ Options:
   --max-iterations <n>    Per-session iteration cap for spawned workers
   --memory-dir <path>     Phase 3 memory dir forwarded to spawned workers
   --force-review          Re-review a group even if it already has a verdict
+  --retry-failed          Operator retry (#201): force a continuation
+                          spawn on terminal-failed groups (summary "not
+                          feasible" or another non-exhaustion failure) even
+                          when the failure is not the iteration cap or a
+                          known provider failure. Known provider failures
+                          (#121) auto-retry without this flag. A done group
+                          or one with no salvageable progress (empty diff vs
+                          the tracked upstream, no uncommitted changes) is
+                          refused unless --force-retry is also given: retrying
+                          a group that already settled spawns a worker that
+                          repeats done work, and respawning an empty worktree
+                          starts a continuation from scratch.
+  --force-retry           Skip the salvageable-progress gate for --retry-failed
   --dry-run               Print the pipeline plan, change nothing
   --help                  Show this help and exit
 `
@@ -351,6 +366,12 @@ export interface ResumeCliOptions {
 	maxIterations?: number
 	memoryDir?: string
 	forceReview: boolean
+	/** Operator retry (#201): force a continuation spawn on
+	 * terminal-failed groups even when the failure is not the
+	 * iteration cap or a known provider failure. */
+	retryFailed?: boolean
+	/** Skip the salvageable-progress gate for operator retries. */
+	forceRetry?: boolean
 	dryRun: boolean
 	help: boolean
 }
@@ -369,6 +390,8 @@ export function parseResumeArgs(argv: string[]): { options: ResumeCliOptions; er
 		dryRun: false,
 		forceReview: false,
 		help: false,
+		retryFailed: false,
+		forceRetry: false,
 	}
 	const { rest, target, error } = parseTargetArgs(argv)
 	if (error) {
@@ -463,6 +486,13 @@ export function parseResumeArgs(argv: string[]): { options: ResumeCliOptions; er
 			}
 			case "--force-review":
 				options.forceReview = true
+				break
+			case "--retry-failed":
+			case "--retry-group":
+				options.retryFailed = true
+				break
+			case "--force-retry":
+				options.forceRetry = true
 				break
 			case "--dry-run":
 				options.dryRun = true
@@ -1086,6 +1116,13 @@ export interface ResumeGroupOptions {
 	maxIterations?: number
 	memoryDir?: string
 	forceReview: boolean
+	/** Operator override (#201): force a continuation spawn on a
+	 * terminal-failed group even when its summary matches neither the
+	 * iteration cap nor a known provider failure. The salvageable-progress
+	 * gate still applies unless forceRetry is also set. */
+	retryFailed?: boolean
+	/** Skip the salvageable-progress gate (explicit operator override). */
+	forceRetry?: boolean
 	dryRun: boolean
 	write: (text: string) => void
 }
@@ -1236,9 +1273,60 @@ export async function resumeGroup(opts: ResumeGroupOptions): Promise<ResumeGroup
 	}
 
 	// 4. Failed: continuation on iteration-exhaustion (same automatic path as
-	//    the watch loop — handleIterationExhaustion).
+	//    the watch loop — handleIterationExhaustion), on a known transient
+	//    provider failure (#121), or on an explicit operator retry
+	//    (--retry-failed / --retry-group) for any other failed group. An
+	//    explicit retry on a NON-failed group is a usage error, not a silent
+	//    no-op (#201 acceptance): a done group must run the normal pipeline,
+	//    never a continuation spawn. A missing worktree was already
+	//    re-checked out above (or orphaned the group), so a worktree that is
+	//    STILL missing here means the re-checkout path raced or the path is
+	//    unusable — never spawn into the void.
+	if (opts.retryFailed === true && group.status !== "failed") {
+		const refused = `${group.name} is ${group.status}, `
+			+ `not terminal-failed — refusing operator retry (only a `
+			+ `failed group can be retried)`
+		return { outcome: "error", group, message: refused }
+	}
 	if (group.status === "failed") {
-		if (isIterationExhaustion(group.summary)) {
+		// Iteration-exhaustion and known provider failures
+		// auto-continue exactly like the watch loop (no flag needed);
+		// --retry-failed additionally forces ANY other failure through
+		// the same continuation spawn (operator retry, #201).
+		const forced = opts.retryFailed === true
+			&& !canAutoContinue(group)
+		const retryAnyway = canAutoContinue(group)
+			|| opts.retryFailed === true
+		if (retryAnyway) {
+			if (!fs.existsSync(wtPath)) {
+				await recordCost(group)
+				const gone = `${group.name}'s worktree is missing `
+					+ `(${wtPath}) — refusing operator retry; restore the `
+					+ `worktree or re-checkout branch ${group.branch ?? "?"} first`
+				return { outcome: "failed", group, message: gone }
+			}
+			// Operator retries (#201) must not respawn an empty worktree:
+			// without salvageable progress the continuation worker would
+			// start from scratch on the same branch. Same real-changes
+			// gate the review path uses, unless explicitly overridden.
+			const empty = forced
+				&& opts.forceRetry !== true
+				&& !hasRealWorktreeChanges(wtPath)
+			if (empty) {
+				await recordCost(group)
+				const hint = `${group.name} has no salvageable `
+					+ `progress (empty diff vs upstream, `
+					+ `no uncommitted changes) — refusing `
+					+ `operator retry; re-run with `
+					+ `--force-retry to override`
+				return { outcome: "failed", group, message: hint }
+			}
+			const prev = (group.summary ?? "unknown").slice(0, 200)
+			const reason = forced
+				? `operator retry (previous failure: ${prev})`
+				: !isIterationExhaustion(group.summary)
+					? "transient provider failure"
+					: "worker hit the iteration cap"
 			const decision = handleIterationExhaustion(
 				group,
 				repo,
@@ -1246,12 +1334,21 @@ export async function resumeGroup(opts: ResumeGroupOptions): Promise<ResumeGroup
 				opts.mode,
 				workerModel,
 				opts.maxIterations,
+				opts.retryFailed === true,
 			)
-			if (decision.shouldSpawn && decision.taskFilePath && decision.taskContent && decision.spawnCommand) {
-				write(`[resume] ${group.name}: worker hit the iteration cap — continuation ${decision.newContinuationCount}...\n`)
+			if (decision.shouldSpawn && decision.taskFilePath
+				&& decision.taskContent && decision.spawnCommand) {
+				const note = `[resume] ${group.name}: ${reason}`
+				write(`${note} — continuation `
+					+ `${decision.newContinuationCount}...\n`)
 				if (dryRun) {
-					write(`  dry-run: would write ${path.relative(repo, decision.taskFilePath)} and run:\n    ${decision.spawnCommand}\n`)
-					return { outcome: "in-flight", group, message: `dry-run: continuation ${decision.newContinuationCount} ready for ${group.name}` }
+					const plan = path.relative(repo, decision.taskFilePath)
+					write(`  dry-run: would write ${plan} and run:\n`)
+					write(`    ${decision.spawnCommand}\n`)
+					const short = `dry-run: continuation `
+						+ `${decision.newContinuationCount} ready `
+						+ `for ${group.name}`
+					return { outcome: "in-flight", group, message: short }
 				}
 				fs.mkdirSync(path.dirname(decision.taskFilePath), { recursive: true })
 				fs.writeFileSync(decision.taskFilePath, decision.taskContent, "utf-8")
@@ -1261,8 +1358,11 @@ export async function resumeGroup(opts: ResumeGroupOptions): Promise<ResumeGroup
 						...process.env,
 						HEADLESSCODE_ROOT: HARNESS_ROOT,
 						HEADLESSCODE_AGENT_EXECUTOR: group.executor ?? "builtin",
-						HEADLESSCODE_NATIVE_MUSE_MODEL: group.executor === "muse" ? group.museModel ?? "" : "",
-						...(opts.memoryDir ? { HEADLESSCODE_MEMORY_DIR: path.resolve(opts.memoryDir) } : {}),
+						HEADLESSCODE_NATIVE_MUSE_MODEL:
+							group.executor === "muse" ? group.museModel ?? "" : "",
+						...(opts.memoryDir
+							? { HEADLESSCODE_MEMORY_DIR: path.resolve(opts.memoryDir) }
+							: {}),
 					},
 					stdio: "inherit",
 				})
@@ -1270,17 +1370,23 @@ export async function resumeGroup(opts: ResumeGroupOptions): Promise<ResumeGroup
 					await patchGroup(statePath, group.name, {
 						status: "needs-human",
 						continuationCount: decision.newContinuationCount,
-						last_activity: { note: `continuation spawn failed after ${decision.newContinuationCount} attempt(s); needs human` },
+						last_activity: {
+							note: `continuation spawn failed after `
+								+ `${decision.newContinuationCount} attempt(s); needs human`,
+						},
 					})
 					return needsHumanOutcome(
 						opts,
 						reloadedGroup(statePath, group.name, group),
-						`continuation spawn failed (exit ${spawnResult.status}) — marked needs-human`,
+						`continuation spawn failed (exit ${spawnResult.status}) `
+							+ `— marked needs-human`,
 					)
 				}
 				const stateAfter = await patchGroup(statePath, group.name, decision.patch)
 				const updated = stateAfter.groups.find((g) => g.name === group.name) ?? group
-				return { outcome: "in-flight", group: updated, message: `continuation ${decision.newContinuationCount} spawned on ${group.name}` }
+				const spawned = `continuation ${decision.newContinuationCount} `
+					+ `spawned on ${group.name}`
+				return { outcome: "in-flight", group: updated, message: spawned }
 			}
 			if (decision.patch.status === "needs-human") {
 				if (!dryRun) {
@@ -1289,12 +1395,15 @@ export async function resumeGroup(opts: ResumeGroupOptions): Promise<ResumeGroup
 				return needsHumanOutcome(
 					opts,
 					dryRun ? group : reloadedGroup(statePath, group.name, group),
-					`${group.name} exhausted its continuation budget (cap ${opts.maxContinuations}) — needs human`,
+					`${group.name} exhausted its continuation budget `
+						+ `(cap ${opts.maxContinuations}) — needs human`,
 				)
 			}
 		}
 		await recordCost(group)
-		return { outcome: "failed", group, message: `${group.name} failed (exit ${group.exit_code ?? "?"}) and is not continuable` }
+		const stuck = `${group.name} failed (exit ${group.exit_code ?? "?"}) `
+			+ `and is not continuable`
+		return { outcome: "failed", group, message: stuck }
 	}
 
 	// 5. Done: review → rework-if-needed → QA → cost.
@@ -1806,6 +1915,8 @@ export async function resumeMain(argv: string[], io: ResumeIo = {}): Promise<num
 			maxIterations: options.maxIterations,
 			memoryDir: options.memoryDir,
 			forceReview: options.forceReview,
+			retryFailed: options.retryFailed,
+			forceRetry: options.forceRetry,
 			dryRun: options.dryRun,
 			write: writeOut,
 		})

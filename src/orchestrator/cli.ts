@@ -1070,6 +1070,21 @@ export interface ContinuationDecision {
 	* - At the cap: no spawn; the group is marked `needs-human` (a TERMINAL state,
 	*   deliberately distinct from `failed`).
 	*/
+export function continuationNote(forced: boolean, count: number): string {
+	const cause = forced
+		? "operator retry"
+		: "previous session hit the iteration cap"
+	return `continuation ${count}: ${cause}; re-spawned worker on same worktree`
+}
+
+export function canAutoContinue(group: OrchestratorGroup): boolean {
+	if (group.exit_code === 0) {
+		return false
+	}
+	return isIterationExhaustion(group.summary)
+		|| isProviderFailure(group.summary)
+}
+
 export function handleIterationExhaustion(
 	group: OrchestratorGroup,
 	repo: string,
@@ -1077,9 +1092,10 @@ export function handleIterationExhaustion(
 	mode: string,
 	model?: string,
 	maxIterations?: number,
+	force?: boolean,
 ): ContinuationDecision {
 	const current = typeof group.continuationCount === "number" ? group.continuationCount : 0
-	if (group.exit_code === 0 || !(isIterationExhaustion(group.summary) || isProviderFailure(group.summary))) {
+	if (!force && !canAutoContinue(group)) {
 		// Real failure — budget stops and every other exit reason stay
 		// terminal. No patch: the watcher's "failed" stands.
 		return { shouldSpawn: false, newContinuationCount: current, patch: {} }
@@ -1116,7 +1132,7 @@ export function handleIterationExhaustion(
 				continuationCount: newContinuationCount,
 				// Fresh spawned timestamp: the stall guard must measure the
 				// continuation worker, not the (possibly hours-old) attempt
-				// that hit the cap.
+				// behind it.
 				spawned: now,
 				// A fresh session starts clean: drop the previous attempt's
 				// completion artifacts, review/QA records and stall flag.
@@ -1132,7 +1148,10 @@ export function handleIterationExhaustion(
 				// handleReviewVerdict's patch above.
 				cost_recorded: undefined,
 				last_activity: {
-					note: `continuation ${newContinuationCount}: previous session hit the iteration cap; re-spawned worker on the same worktree`,
+					note: continuationNote(
+						force === true,
+						newContinuationCount,
+					),
 				},
 			},
 		}
