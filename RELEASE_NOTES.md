@@ -1,3 +1,21 @@
+# headlesscode v1.9.20
+
+- Operator resume flag (#201, PR #205): `orchestrate --retry-failed / --retry-group`
+  re-spawns failed groups on the same worktree via the in-round continuation path;
+  refuses done groups, missing/empty worktrees (override: `--force-retry`). 56 tests.
+- Skill-warning UX (#170): `--quiet-skills` flag silences known-unusable skill warnings.
+- Standards burn-down (#183): execution-provider test file within limits.
+- Tier 3 gate root fix (#200, partial): harness-owned gate tools resolve against
+  HARNESS_ROOT and bare-JS fixtures skip type/tests — the MODULE_NOT_FOUND crash is
+  gone. e2e-phase4 stays red on baseline drift from the v1.9.19 mcp-prompts files;
+  #200 remains open for the baseline-regen follow-up.
+
+## Verification
+
+- `npx tsc --noEmit` clean on merged master; targeted suites green: resume 56/56,
+  review-gates 7/7, terminal chat 15/15 + runtime 4/4, execution-provider 5/5.
+- Zero NEW check-standards/check-architecture findings in this round's touched files
+  (remaining NEWs are pre-existing origin/master baseline drift).
 # headlesscode v1.9.19
 
 - MCP prompts parity (#193, PR #202): read-only `mcp_list_prompts` /
