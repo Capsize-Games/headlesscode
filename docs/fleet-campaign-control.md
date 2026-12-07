@@ -34,9 +34,9 @@ checks.
 
 The current repository definition is the Curl entry for CVE-2026-92390. Code
 includes the fixed evaluator profile `curl-92390-fixed-v1` and a
-qualification-only preflight for its pinned source proof. That proof does not
-establish worker qualification and the preflight is not a patch worker or a
-general advisory approval. The live private worker registry is empty and the
+qualification-only preflight for its pinned source proof. That proof validates
+only the pinned source recipe; it is not a worker qualification, a patch
+worker, or a general advisory approval. The live private worker registry is empty and the
 campaign definition reports `workerQualified=false`. The Curl campaign is
 disabled and blocked on prerequisites. No live CVE worker is currently
 runnable or claimed.

@@ -13,8 +13,8 @@ recorded in `ATTRIBUTION.md`.
 
 ## Security first
 
-This agent **executes arbitrary shell commands as the invoking user** — that
-is its core function. Read [`SECURITY.md`](./SECURITY.md) before running it
+This agent **executes arbitrary shell commands as the invoking user** (that is
+its core function). Read [`SECURITY.md`](./SECURITY.md) before running it
 unattended or pointing it at untrusted repositories, and never weaken the
 permission layer without a very explicit reason. If you are adding a feature
 that executes commands or reads secrets, think about the least-privilege
@@ -32,11 +32,11 @@ npm run typecheck    # npx tsc --noEmit
 
 **Optional: the `browser_action` tool's tests.** `src/tools/__tests__/browser-action.test.ts`
 launches a real headless Chromium via Playwright. `npm install` only installs
-the `playwright` npm package, not the browser binary itself — run
+the `playwright` npm package, not the browser binary itself; run
 `npx playwright install chromium` once to enable those tests. Without it, the
-suite detects the missing binary, prints a clear skip message, and exits 0
-(this is treated as an environment gap, not a test failure — the rest of
-`npm test` still runs and still gates your change).
+suite detects the missing binary, prints a clear skip message, and exits 0.
+This is treated as an environment gap rather than a test failure, so the rest of
+`npm test` still runs and gates your change.
 
 ## Test conventions
 
@@ -48,16 +48,16 @@ suite detects the missing binary, prints a clear skip message, and exits 0
 - **Discovery is automatic.** `npm test` runs `scripts/run-tests.mjs`, which
   globs every `*.test.ts` under `src/` (plus a short explicit list of
   non-test-suffixed check scripts) and runs them sequentially, fail-fast. A
-  new test file needs **zero** edits outside the file itself — do not add it
+  new test file needs **zero** edits outside the file itself; do not add it
   to `package.json` by hand.
 - **Verification bar for any change to `src/`:**
   1. `npx tsc --noEmit` is clean (respect the strictness `tsconfig.json`
-     actually configures — no `any`, `@ts-ignore`, or `!` escapes).
+     configures: no `any`, `@ts-ignore`, or `!` escapes).
   2. `npm test` passes in full. A targeted run (`npm test -- <substring>` or
      `npx tsx <test-file>`) is fine while iterating, but the full suite is
      the gate.
 - **Orchestrator / watcher / spawn / worker changes** also re-run the
-  relevant suites under `scripts/e2e*/run.sh` — these exercise real
+  relevant suites under `scripts/e2e*/run.sh`. These exercise real
   spawn/watch/review flows against a local mock LLM server, not just
   unit-level logic.
 
@@ -65,32 +65,32 @@ suite detects the missing binary, prints a clear skip message, and exits 0
 
 `npm test` is fail-fast over every `src/**/*.test.ts` file: the first
 failure stops the run, so a red line early in the output can hide hundreds
-of unrun files behind it. The tiers below already exist implicitly — this
+of unrun files behind it. The tiers below already exist implicitly; this
 table names them so a red run is diagnosable without guessing which
 external dependency a failure needs.
 
 | Tier | Command | Needs | Time | A failure means |
 | --- | --- | --- | --- | --- |
-| 0 — typecheck | `npx tsc --noEmit` | Nothing (no deps beyond `npm install`) | ~1 min | A real type error in `src/`; fix the code, never silence with `any` / `@ts-ignore` / `!`. |
-| 1 — unit + fake tests | `npm test` (full) or `npm test -- <substring>` / `npx tsx <test-file>` while iterating | Nothing: no network, no key, no private source | Minutes (~~330 files, fail-fast) | A real regression — unless the line says `SKIP`, see below. |
-| 2 — private Fleet integration | Same `npm test` run, files matching `fleet` / `repository-budget-v2` | Staged `FLEET_SECURITY_WATCH_TEST_ROOT` (private CI only, via `scripts/stage-fleet-test-source.mjs`) | Skips in seconds without it | `SKIP <label>: Fleet source not staged` + exit 0 = expected on a public checkout, not a failure. A hard error naming `operations/campaign_budget_bridge.py` = the env var is set but points nowhere usable (misconfiguration, not absence). |
-| 3 — e2e shells | `bash scripts/e2e/run.sh` (Phase 1 CLI vs mock OpenRouter); `scripts/e2e-phase*/run.sh` for orchestrator / watcher / QA / deploy flows | `npm install` only; mock server is local, no key, no network | Minutes each | The harness/CLI contract broke end-to-end; Tier 1 passing + Tier 3 red points at spawn/watch/review wiring, not unit logic. |
-| 4 — live / opt-in | Playwright browser tests inside `npm test` (`src/tools/__tests__/browser-action.test.ts`); GPU / Ollama / live-model runs | `npx playwright install chromium` for the browser tests (without it the file prints a `skip browser_action suite` line and exits 0); live runs need their own credentials/hardware | Varies | Browser file skipping = environment gap, not a regression. A live-model failure reproduces only with that backend/key — record which one in the issue. |
+| 0: typecheck | `npx tsc --noEmit` | Nothing (no deps beyond `npm install`) | ~1 min | A real type error in `src/`; fix the code, never silence with `any` / `@ts-ignore` / `!`. |
+| 1: unit + fake tests | `npm test` (full) or `npm test -- <substring>` / `npx tsx <test-file>` while iterating | Nothing: no network, no key, no private source | Minutes (~337 files, fail-fast) | A real regression, unless the line says `SKIP` (see below). |
+| 2: private Fleet integration | Same `npm test` run, files matching `fleet` / `repository-budget-v2` | Staged `FLEET_SECURITY_WATCH_TEST_ROOT` (private CI only, via `scripts/stage-fleet-test-source.mjs`) | Skips in seconds without it | `SKIP <label>: Fleet source not staged` + exit 0 is expected on a public checkout, not a failure. A hard error naming `operations/campaign_budget_bridge.py` means the env var is set but points nowhere usable (misconfiguration, not absence). |
+| 3: e2e shells | `bash scripts/e2e/run.sh` (Phase 1 CLI vs mock OpenRouter); `scripts/e2e-phase*/run.sh` for orchestrator / watcher / QA / deploy flows | `npm install` only; mock server is local, no key, no network | Minutes each | The harness/CLI contract broke end-to-end; Tier 1 passing + Tier 3 red points at spawn/watch/review wiring, not unit logic. |
+| 4: live / opt-in | Playwright browser tests inside `npm test` (`src/tools/__tests__/browser-action.test.ts`); GPU / Ollama / live-model runs | `npx playwright install chromium` for the browser tests (without it the file prints a `skip browser_action suite` line and exits 0); live runs need their own credentials/hardware | Varies | Browser file skipping is an environment gap, not a regression. A live-model failure reproduces only with that backend/key; record which one in the issue. |
 
 Notes:
 
 - Tier 2 skip line is exact: `SKIP <label>: Fleet source not staged`.
-  Match that wording when adding a new Fleet-dependent entry — use the
+  Match that wording when adding a new Fleet-dependent entry by using the
   shared `shouldSkipFleetTest(label)` probe in
-  `src/campaigncontrol/__tests__/fleet-test-source.ts` and exit 0.
+  `src/campaigncontrol/__tests__/fleet-test-source.ts` and exiting 0.
 - Tier 4 browser skip line is exact: `skip browser_action suite:
   Chromium is not installed for Playwright`. Do not convert skips to
-  failures to "make CI stricter" — the skips are the contract that lets a
+  failures to "make CI stricter": the skips are the contract that lets a
   fresh public clone reach a green Tier 0+1 run.
 - CI (`.github/workflows/ci.yml`) runs only on the private maintenance
   repo: typecheck, standards/architecture gates, full `npm test` (with the
   Fleet source staged and the Playwright browser installed), and
-  `scripts/e2e/run.sh`. Public contributors get no CI signal — a green
+  `scripts/e2e/run.sh`. Public contributors do not receive CI runs; a green
   Tier 0+1 run plus clean Tier 2 skips is the merge-ready bar from a
   public checkout.
 
@@ -113,13 +113,13 @@ Notes:
   from `ATTRIBUTION.md` before adding a shim.
 - **Comments are minimal.** Only when the WHY is genuinely non-obvious.
 - **Docs vs. plans.** `docs/*.md` describes how a shipped subsystem works.
-  `plans/*.md` are standalone work orders for an external agent to execute —
-  each must be fully self-contained and must not reference internal-only
+  `plans/*.md` are standalone work orders for an external agent to execute;
+  each must be self-contained and must not reference internal-only
   planning artifacts.
 - **Plan docs cite verified locations.** Every code reference in a
-  `plans/*.md` doc must include the real file path AND line
-  number/range (e.g. `src/checkpoints/cli.ts:12-30`), verified by actually
-  reading or grepping the file at writing time — never recalled from memory.
+  `plans/*.md` doc must include the real file path and line
+  number/range (e.g. `src/checkpoints/cli.ts:12-30`), verified by
+  reading or grepping the file at writing time rather than recalling from memory.
 
 ## Working with issues
 
@@ -140,8 +140,8 @@ Notes:
   `package.json` version plus a floating `latest` (versioned tag for
   reproducibility, `latest` for local experimentation only).
 - Cut a release by pushing a `v<version>` tag whose version matches
-  `package.json` exactly — `.github/workflows/publish.yml` requires the
-  tag's `package.json` version to match the pushed `v*` tag. Do not retag or
+  `package.json` exactly (`.github/workflows/publish.yml` requires the
+  tag's `package.json` version to match the pushed `v*` tag). Do not retag or
   move an existing tag.
 - `npm run check-version` verifies every tracked in-repo image/tag reference
   matches `package.json` (historical examples stay allow-listed with reasons
@@ -151,4 +151,4 @@ Notes:
 
 All contributors and maintainers are expected to follow our
 [Code of Conduct](./CODE_OF_CONDUCT.md). Be respectful, be constructive, and
-assume good faith — this project is small and every contribution matters.
+assume good faith; this project is small and every contribution matters.

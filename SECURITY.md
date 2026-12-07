@@ -5,7 +5,7 @@
 `headlesscode` is a **headless coding-agent harness**: an AI model reads a task,
 then drives your machine by running shell commands and editing files. By design,
 an unconfigured session runs **arbitrary commands with your full user
-privileges** and can **read and modify your files** — including `~/.ssh`,
+privileges** and can **read and modify your files**, including `~/.ssh`,
 `~/.aws`, and any other credentials the user can access.
 
 **Run it only on a machine you are willing to let an AI operate, only on
@@ -23,9 +23,9 @@ An unconfigured session gives the agent:
 - **Arbitrary shell command execution.** `execute_command` spawns the
   model-supplied command string with `shell: true`, the full process
   environment, and no sandbox (see
-  [`src/tools/executor.ts`](src/tools/executor.ts:1286) and
-  [`src/permissions/commands.ts`](src/permissions/commands.ts:834)). The
-  command runs as **you** — the same OS user, with the same files, network
+  [`src/tools/executor.ts`](src/tools/executor.ts) and
+  [`src/permissions/commands.ts`](src/permissions/commands.ts)). The
+  command runs as **you**: the same OS user, with the same files, network
   access, and credentials the harness process has. There is no per-command
   approval prompt (the harness is non-interactive by design), no container, and
   no privilege boundary.
@@ -33,7 +33,7 @@ An unconfigured session gives the agent:
   `search_replace`, `edit_file`) can create and overwrite any file under the
   workspace root. Reads are not restricted at all.
 
-An empty `allowedCommands` list means **allow everything** — only the
+An empty `allowedCommands` list means **allow everything**; only the
 `deniedCommands` list (also empty by default) restricts anything. This is a
 deliberate design choice for a headless tool: it preserves the behavior of a
 local CLI that a developer runs in their own checkout. It is **not** a security
@@ -58,7 +58,7 @@ have not reviewed.
 
 If the task text, the repository, or anything the agent will read could be
 hostile, treat the agent as untrusted code running as your user. The only safe
-mitigation is OS-level isolation **outside** this project — for example a
+mitigation is OS-level isolation **outside** this project, such as a
 throwaway container, VM, or dedicated user account with no access to your real
 credentials:
 
@@ -75,19 +75,19 @@ and rules files do not replace that boundary.
 ## Browser and vision cloud data flow
 
 Two agent-driven tools send data off the machine as part of their normal
-operation — not a bug, but worth knowing before pointing either at anything
-sensitive:
+operation (not a bug, but worth knowing before pointing either at anything
+sensitive):
 
 - **Browser tool.** `browser_action` (see
-  [`src/tools/browser/service.ts`](src/tools/browser/service.ts:112)) launches
+  [`src/tools/browser/service.ts`](src/tools/browser/service.ts)) launches
   a headless Chromium instance and navigates it to whatever URL the model
   supplies. The page content, cookies set by the site, and any redirects are
-  fetched directly by the browser process on your machine/network — the same
+  fetched directly by the browser process on your machine/network, the same
   as visiting the URL yourself. If the model is given (or invents) a URL for
   an internal or sensitive endpoint, that page's content becomes visible to
   the model in its response.
 - **Vision (image description).** `describeImage`
-  (see [`src/vision/describe.ts`](src/vision/describe.ts:118)) base64-encodes
+  (see [`src/vision/describe.ts`](src/vision/describe.ts)) base64-encodes
   a screenshot or workspace image and POSTs it to OpenRouter
   (`openrouter.ai`, or `HEADLESSCODE_VISION_MODEL`'s configured provider) for
   captioning, then feeds the description back into the model's context. The
@@ -101,16 +101,16 @@ would not otherwise send to a third-party cloud API.
 ## The permissions mechanism (defense in depth, not a boundary)
 
 The harness ships an optional permissions layer that can restrict what the
-agent does — see [`docs/central-store.md`](docs/central-store.md) and
+agent does; see [`docs/central-store.md`](docs/central-store.md) and
 [`src/permissions/config.ts`](src/permissions/config.ts). It includes:
 
 - `--allowed-commands` / `--denied-commands` (or
   `HEADLESSCODE_ALLOWED_COMMANDS` / `HEADLESSCODE_DENIED_COMMANDS`, or a
-  central `permissions.json`) — allow/deny prefix matching for commands.
-- `--protected-files` / `HEADLESSCODE_PROTECTED_FILES` — glob patterns of files
+  central `permissions.json`): allow/deny prefix matching for commands.
+- `--protected-files` / `HEADLESSCODE_PROTECTED_FILES`: glob patterns of files
   the write tools refuse to touch (defaults protect `.env`, `*.pem`, `*.key`,
   `id_rsa*`).
-- `--allow-protected-writes` — explicit escape hatch that bypasses the
+- `--allow-protected-writes`: explicit escape hatch that bypasses the
   protected-files check (OFF by default).
 
 This layer is useful defense in depth against accidents and makes refusal
@@ -122,15 +122,15 @@ restrict what the agent can *read* or what allowed commands can accomplish.
 
 ## Known limitations (tracked audit findings)
 
-These are specific, known gaps in the defense-in-depth layers above — not new
-risks beyond the "not a sandbox" scope already documented, but concrete ways
-the prefix-match and pattern-based checks can be evaded. Documented here per
-the project's own audit process rather than silently left implicit.
+These are specific, known gaps in the defense-in-depth layers above. They are
+not new risks beyond the "not a sandbox" scope already documented, but concrete
+ways the prefix-match and pattern-based checks can be evaded, recorded here per
+the project's audit process rather than left implicit.
 
 - **Deny-list is a raw-string prefix match, not a program-identity check**
-  (`src/permissions/commands.ts` — `findLongestPrefixMatch`). A deny entry of
+  (`src/permissions/commands.ts`, `findLongestPrefixMatch`). A deny entry of
   `rm` is trivially evaded by `command rm`, `/bin/rm`, `env rm`, `xargs rm`,
-  or `python -c "shutil.rmtree(...)"` — none of these share the `rm` prefix.
+  or `python -c "shutil.rmtree(...)"`, because none of these share the `rm` prefix.
   The allow/deny mechanism is prefix matching on the literal command string by
   design (ported verbatim from upstream for parity); it does not resolve
   `argv[0]`, follow `PATH`, or understand that many programs can accomplish
@@ -162,8 +162,9 @@ the project's own audit process rather than silently left implicit.
   process's environment (`printenv`, `env`) and having that flow into the LLM
   context. Acceptable for the documented trusted-single-user model; a real
   constraint if this project is ever run multi-tenant (see
-  `docs/multi-tenant-hosting-design.md`) — don't put shared secrets in a
-  session's environment that a given task should not be able to see.
+  [`docs/multi-tenant-hosting-design.md`](docs/multi-tenant-hosting-design.md)):
+  do not put shared secrets in a session's environment that a given task should
+  not be able to see.
 
 ## Reporting vulnerabilities
 
@@ -186,21 +187,21 @@ have a separate backport commitment.
 
 If you are auditing the codebase, the highest-value targets are:
 
-- `src/tools/executor.ts` — the tool executor, including the
+- `src/tools/executor.ts`: the tool executor, including the
   `execute_command` handler that spawns shell commands and the path-traversal
   guard for file tools.
-- `src/permissions/` — command allow/deny, protected files, and the
+- `src/permissions/`: command allow/deny, protected files, and the
   central-store protection; defaults are documented in `config.ts`.
-- `src/cloud/` and `src/orchestrator/` — session isolation, worktree
+- `src/cloud/` and `src/orchestrator/`: session isolation, worktree
   spawning, and the scripts they shell out to (`scripts/*.sh`).
-- `src/vendor/` — third-party source and its smoke checks. See
-  `ATTRIBUTION.md` for the licensed source inventory; upstream security
-  fixes should be tracked in the vendor notes linked there.
+- `src/vendor/`: third-party source and its smoke checks. See
+  [`ATTRIBUTION.md`](ATTRIBUTION.md) for the licensed source inventory; upstream
+  security fixes should be tracked in the vendor notes linked there.
 
-The npm package (`npm pack`) ships only the runtime source under `src/`
-(excluding `__tests__/`), `shared/`, and the top-level docs — internal
-`plans/`, `recon/`, `.roo/`, and dev scripts are intentionally excluded (see
-the `files` field in `package.json`).
+The npm package (`npm pack`) ships `bin/`, runtime source under `src/`
+(excluding `__tests__/`), `shared/`, selected `scripts/`, and selected docs.
+Internal `plans/`, `recon/`, `.roo/`, and dev scripts are excluded (see the
+`files` field in `package.json`).
 
 ## Responsible-use checklist
 

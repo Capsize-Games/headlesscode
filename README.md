@@ -276,8 +276,8 @@ Registering a project detects its stack, ensures `.gitignore` excludes
 embedding API and can incur charges unless skipped or configured for Ollama.
 
 ```bash
-headlesscode init --workspace ~/Projects/your-project
-headlesscode init --workspace ~/Projects/your-project --skip-index
+headlesscode init --workspace /path/to/repo
+headlesscode init --workspace /path/to/repo --skip-index
 ```
 
 See `headlesscode init --help` for `--skip-codemap` and embedding-backend
@@ -289,15 +289,21 @@ and each subcommand's `--help` for complete usage.
 
 `headlesscode improve --dry-run` resolves the base commit and prints planned
 candidate worktrees. A real run requires PostgreSQL, a shared S3-compatible
-artifact store, and at least one registered `headlesscode rsi-worker`. The
-coordinator queues sanitized mutation snapshots and visible evaluation jobs;
-workers run each in a fresh OpenShell guest. Fitness, paired baseline
+artifact store, and at least one registered `headlesscode rsi-worker`. Each
+worker process runs one guest at a time and needs a unique worker ID and
+OpenShell gateway ID.
+
+The coordinator queues sanitized mutation snapshots and visible evaluation jobs;
+workers run each job in a fresh OpenShell guest. Fitness, paired baseline
 comparison, archives, and selection stay in the coordinator. Hidden evaluation
-remains disabled. A 2026-09-29 bounded run used two workers on the same local
-OpenShell gateway; both candidate evaluation jobs were leased concurrently.
-The run used a temporary `clamp.js` fixture and does not establish general
-headlesscode improvement or multi-gateway operation. An earlier bounded run
-passed visible checks but made no source change and was rejected.
+remains disabled. The queue stores job state, worker registrations, leases,
+retries, and admission policy in PostgreSQL while artifact bytes stay in object
+storage; claims currently serialize on a queue-policy row.
+
+Bounded local runs so far have exercised only temporary fixture tasks on a single
+local OpenShell gateway, and queue concurrency tests used simulated workers
+against local PostgreSQL and RustFS. Multi-gateway operation and general
+HeadlessCode self-improvement are not yet qualified.
 
 ```bash
 npx tsx src/cli.ts improve --repo . --dry-run
@@ -316,20 +322,8 @@ docker build -f docker/OpenShell-RSI-Training.Dockerfile -t headlesscode-openshe
 ```
 
 The RSI Dockerfile extends `headlesscode-openshell:local` and removes the RSI
-source, test files, and hidden evaluation suite from the guest image. See the [RSI design](./docs/recursive-self-improvement.md)
-for worker and queue configuration.
-
-The queue stores job state, worker registrations, leases, retries, and admission
-policy in PostgreSQL; artifact bytes remain in object storage. Local integration
-tests used 12 simulated workers and 100 queued jobs, including a 20 MiB artifact. Each
-worker process currently runs one guest at a time and must be configured with a
-unique worker ID and OpenShell gateway ID. The two-worker run observed 4.008
-seconds of concurrent evaluation leases on one gateway. A local PostgreSQL/
-RustFS test drained the remaining 96 jobs with 12 simulated workers in 446 ms
-(215.2 jobs/s), after the initial four jobs were claimed and completed to
-verify admission limits;
-claims still serialize on a queue-policy row, and neither result qualifies a
-multi-host deployment. Remaining work is:
+source, test files, and hidden evaluation suite from the guest image. Remaining
+RSI work:
 
 | Issue | Work |
 | --- | --- |
@@ -341,8 +335,9 @@ multi-host deployment. Remaining work is:
 | [#8](https://github.com/Capsize-Games/headlesscode/issues/8) | Adversarial review and bounded OpenShell break tests are implemented; live provider-backed review is unvalidated. |
 | [#9](https://github.com/Capsize-Games/headlesscode/issues/9) | An OpenShell QLoRA prototype is covered by mocked job tests; the supplied GGUF is rejected before enqueue, and no live training is validated. |
 
-See the [RSI design](./docs/recursive-self-improvement.md) and
-[run progress](./docs/rsi-progress.md).
+See [RSI design](./docs/recursive-self-improvement.md) and
+[run progress](./docs/rsi-progress.md) for worker configuration, queue details,
+and run records.
 
 ## Core CLI options
 
@@ -378,7 +373,7 @@ must be enforced by the runtime or sandbox.
 | Area | Entry points | Responsibility |
 | --- | --- | --- |
 | CLI and session loop | [`src/cli.ts`](./src/cli.ts), [`src/engine/`](./src/engine/) | Command dispatch, prompt construction, LLM/tool loop, iteration and context limits. |
-| Model and tools | [`src/llm/`](./src/llm/), [`src/tools/`](./src/tools/) | OpenRouter client, tool execution, output handling, and workspace path checks. |
+| Model and tools | [`src/llm/`](./src/llm/), [`src/tools/`](./src/tools/) | Model clients (OpenRouter, Meta Model API, local backends), tool execution, output handling, and workspace path checks. |
 | Parallel orchestration | [`src/orchestrator/`](./src/orchestrator/), [`scripts/spawn-parallel-worktrees.sh`](./scripts/spawn-parallel-worktrees.sh) | Issue grouping, worktree workers, completion state, review, rework, QA, and deploy gating. |
 | GitHub intake | [`src/watcher/`](./src/watcher/) | Label polling, durable idempotency, pending work, and bounded spawning. |
 | Runtime providers | [`src/cloud/`](./src/cloud/) | Local process, Docker, and OpenShell implementations of the session lifecycle. `orchestrate` and `watch` can select OpenShell for worker sessions. |
@@ -399,7 +394,7 @@ shell commands safe by itself.
 | `npm run typecheck` | TypeScript type check. |
 | `npm run smoke` | Vendored prompt-builder smoke test; no network. |
 | `npm test` | Unit tests using local/fake dependencies where provided. |
-| `CONTRIBUTING.md` → Testing | Test tiers: what each tier needs and what a red run means. |
+| [CONTRIBUTING.md#testing](./CONTRIBUTING.md#testing) | Test tiers: what each tier needs and what a red run means. |
 | `npm run cli -- --dry-run --workspace .` | Build this repository's system prompt. |
 | `bash scripts/e2e/run.sh` | Phase 1 CLI integration against mock OpenRouter. |
 | `bash scripts/e2e-phase2/run.sh` | Orchestrator spawn/watch/review integration. |

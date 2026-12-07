@@ -1,4 +1,4 @@
-# Memory — UwUChat API contract (Phase 3)
+# Memory: UwUChat API contract (Phase 3)
 
 This document defines the **harness-side client contract** for the Phase 3
 memory subsystem and the **expected AIRunner/UwUChat REST endpoints** that will
@@ -49,7 +49,7 @@ interface RecallResult {
 ```
 
 `LocalMemoryStore` implements this today with plain fs + JSONL. `UwUChatMemoryStore`
-implements the exact same interface over HTTP — callers cannot tell which
+implements the exact same interface over HTTP, so callers cannot tell which
 backend is in use.
 
 ---
@@ -133,8 +133,8 @@ Response `200`: `{ "sessions": [ /* SessionSummary[] */ ] }`
 ### 2.6 `GET /api/v1/harness/memory/summaries?project=<p>&maxEntries=<n>`
 
 Response `200`: `{ "summary": "## Rolling session recap …" }` (markdown recap
-of the most recent `maxEntries` sessions for the project — the AgentMemory
-equivalent; no raw history is ever returned).
+of the most recent `maxEntries` sessions for the project, matching the
+AgentMemory format; no raw history is ever returned).
 
 ---
 
@@ -157,27 +157,28 @@ Embedding is computed **harness-side** (local embedding model / the Phase 3
 **persist/query**. The AIRunner side must NOT need an embedding model, must not
 route any embedding computation to the cloud, and must accept
 `queryRecall` with a free-form `query` string (it is the harness that embeds).
-No cloud routing, no rate limiter, no encryption requirement — this is an
-internal dev tool's knowledge, not customer data.
+No cloud routing, no rate limiter, and no encryption requirement apply here,
+because this is an internal dev tool's knowledge rather than customer data.
 
-## 5. Data isolation — HARD REQUIREMENT
+## 5. Data isolation (hard requirement)
 
 The harness memory is **knowledge about the harness's own codebase work**
 ("facts about a codebase and its past decisions"), NOT tenant/user data. The
 AIRunner implementation MUST:
 
-1. **Dedicated schema/service.** Harness facts/sessions live in a schema (or
-   store) dedicated to harness knowledge — never a table or collection that any
-   customer tenant route reads or writes, and never tenant-scoped tables bolted
-   onto. Per-project scoping is by `project` (a repo name), NOT by tenant/user.
+1. **Dedicated schema/service.** Harness facts and sessions live in a schema
+   (or store) dedicated to harness knowledge, never a table or collection that
+   any customer tenant route reads or writes, and never tenant-scoped tables
+   bolted onto. Per-project scoping is by `project` (a repo name), NOT by
+   tenant/user.
 2. **Never reachable via tenant routes.** No existing customer-facing endpoint
    may be able to query or write this store, and these endpoints must not be
    reachable through any tenant-scoped path. This is a genuine
    security-review item (tenant-isolation bugs are this project's most
    recurring incident category).
 3. **No FHE/encryption for the harness's own knowledge** (internal dev tool,
-   not customer data) — but the new API surface itself still gets normal
-   auth/authz scrutiny since it is a new way to reach the AIRunner server.
+   not customer data), though the new API surface still requires normal
+   auth/authz review since it is a new way to reach the AIRunner server.
 4. **No cloud routing / no rate limiter** for this internal memory path.
 
 ## 6. `UwUChatMemoryStore` stub behaviour

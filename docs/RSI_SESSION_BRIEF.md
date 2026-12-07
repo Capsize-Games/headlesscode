@@ -1,4 +1,4 @@
-# HeadlessCode RSI Self-Improvement — Session Brief
+# HeadlessCode RSI Self-Improvement: Session Brief
 
 New session. Read this file first, then work. Parent session stays on the
 upstream-fix campaign and Hetzner pipeline; do not touch those.
@@ -7,13 +7,13 @@ upstream-fix campaign and Hetzner pipeline; do not touch those.
 
 Review the headlesscode codebase, fix what needs fixing, and run the RSI
 loop on headlesscode itself (dogfood the bounded RSI harness against its
-own repo). Workers are authorized for this job — use several in parallel
+own repo). Workers are authorized for this job: use several in parallel
 on genuinely independent subtasks (review areas, test gaps, docs drift),
 serial where they share files.
 
 ## Starting facts (verified 2026-10-27)
 
-- Repo: `~/Projects/headlesscode`, branch `master`, tree CLEAN
+- Repo: `headlesscode` checkout, branch `master`, tree CLEAN
   (HEAD `a1887b3c`, previous `33ac57f7`). Keep it clean: commit completed
   work per the repo's own contribution rules, never rewrite history.
 - It is a coding-agent harness (CLI + HTTP) with bounded RSI that can
@@ -35,8 +35,8 @@ serial where they share files.
    gates is dropped with the reason recorded.
 5. Never weaken a security gate to make a candidate pass. If a gate
    blocks legitimate work, flag it for the owner instead.
-6. No history rewrites, no force pushes. Signing deferred (existing key
-   issue) — do not block on it.
+6. No history rewrites, no force pushes. Signing is deferred (existing key
+   issue); do not block on it.
 
 ## Standing owner constraints (apply here too)
 
@@ -51,8 +51,8 @@ serial where they share files.
 
 ## Box workers are IN scope (added 2026-10-27)
 
-The live Hetzner pipeline — `github-mail-daemon.py`, `queue-drain.py`,
-`fix-worker.py` (repo copies in `fleet-security-watch/operations/`) — is
+The live Hetzner pipeline (`github-mail-daemon.py`, `queue-drain.py`,
+`fix-worker.py`; repo copies in `fleet-security-watch/operations/`) is
 part of the RSI target. It is the highest-value loop to improve: triage
 accuracy, the fix-worker model loop (v1 ack loop live since 2026-10-27;
 code-fix acting still unimplemented), evidence quality.

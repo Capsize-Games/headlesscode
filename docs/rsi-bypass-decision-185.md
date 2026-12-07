@@ -1,4 +1,4 @@
-# Decision record — RSI bypass analysis (#185)
+# Decision record: RSI bypass analysis (#185)
 
 Scope: owner/infra workstream E. No bypass is implemented or landed by this
 record: the named helpers `buildProtectedPaths`,
@@ -50,25 +50,25 @@ must meet the Option A deltas before landing.
   `protectedPathViolations(files, config.protectedPaths)` **before** any
   candidate-controlled command runs and returns a blocked summary without
   executing tests on violation. `src/rsi/__tests__/evaluator.test.ts`
-  additionally pins refusal of supervisor-shell hidden-eval commands.
+  also pins refusal of supervisor-shell hidden-eval commands.
 - `src/rsi/controller-candidates.ts` (full file): `validateCandidateParent`
   checks the **full base-to-parent tree diff** against the hard union, not
-  just the child's own diff — this is the committed fix for the
+  just the child's own diff; this is the committed fix for the
   protected-path laundering finding in
   `docs/rsi-control-and-monitoring-direction.md` §2 finding 3.
 - `src/rsi/worker-harness.ts` + `src/rsi/mutation-allowlist.ts` (full
   files): generation zero is always `fixed-control`
   (`/opt/headlesscode/src/cli.ts`); self-hosted guests execute only the
   selected parent's sanitized snapshot with a frozen image/harness/lock
-  identity, and campaign-scoped mutations additionally require the raw-mode
+  identity, and campaign-scoped mutations also require the raw-mode
   allowlist path check.
-- Gates: `.github/workflows/ci.yml` runs `npx tsc --noEmit`, `npm test`,
+- Gates: `.github/workflows/ci.yml` runs `npx tsc --noEmit`,
   `npm run check-standards`, `npm run check-architecture`, full `npm test`,
   and `bash scripts/e2e/run.sh`; `scripts/rsi-gate.sh` adds the coverage
   floor. Live isolation evidence comes only from
   `npm run rsi:security-canary` per gateway.
 
-## 2. Assumed bypass shape (conditional — diff not inspected)
+## 2. Assumed bypass shape (conditional; diff not inspected)
 
 By name, the bypass would (a) centralize protected-path computation in a
 configurable `buildProtectedPaths`, (b) make the mutation hard set
@@ -80,7 +80,7 @@ parent-lineage admission chain above.
 
 ## 3. Options
 
-| Dimension | Option A — land with added controls (NOT recommended) | Option B — revert / do not land (RECOMMENDED) |
+| Dimension | Option A: land with added controls (not recommended) | Option B: revert / do not land (recommended) |
 | --- | --- | --- |
 | Change | Bypass helpers land plus compensating checks | Bypass never lands; committed controls stand |
 | Security posture | Reopens laundering/DAC-override surface; must re-prove every layer | Preserves defense in depth: snapshot omission, import rejection, pre-test refusal, lineage check |
@@ -90,7 +90,7 @@ parent-lineage admission chain above.
 ## 4. Exact acceptance deltas
 
 **Option B (accept to close #185):** (1) working tree contains none of the
-three symbols — `grep -rn` over `src/rsi/` returns empty; (2)
+three symbols (`grep -rn` over `src/rsi/` returns empty); (2)
 `DEFAULT_PROTECTED_PATHS`, `MUTATION_HARD_PROTECTIONS`, `alwaysOmit`,
 `shouldInclude`, import-time patch checks, pre-test refusal, and
 `validateCandidateParent` byte-identical to base `0dccc11`; (3)
@@ -100,7 +100,7 @@ three symbols — `grep -rn` over `src/rsi/` returns empty; (2)
 `npm run rsi:security-canary` passes on the qualifying gateway;
 (6) `npm run check-standards`, `npm run check-architecture`,
 `scripts/e2e/run.sh` green per `ci.yml`. Test execution is deferred to the
-final phase per workstream constraints — **no gate was run from this
+final phase per workstream constraints; **no gate was run from this
 workstream.**
 
 **Option A (required before any landing, not met):** everything in Option

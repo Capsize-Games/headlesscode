@@ -1,15 +1,15 @@
-# Runner pool — home node runbook (issue #32)
+# Runner pool: secondary node runbook (issue #32)
 
-Claim-based two-machine pool: the home node (`joe@192.168.1.252`) and the
+Claim-based two-machine pool: a secondary runner node and the primary
 workstation each run one continuous `headlesscode watch` with a distinct
 `--runner-id`. Jobs (issues carrying the watcher label) go to whichever
-machine has capacity. There is no central balancer and no new infra — the
+machine has capacity. There is no central balancer and no new infrastructure:
 GitHub claim refs (`headlesscode-claims/issue-N`, see
-[`src/watcher/claims.ts`](../src/watcher/claims.ts)) are the coordination
-primitive. The alternative (central dispatcher SSH-dispatching to the node)
-was decided against: claim-based balancing is the implemented design.
+[`src/watcher/claims.ts`](../src/watcher/claims.ts)) provide the coordination
+primitive. The alternative (a central dispatcher SSH-dispatching to the node)
+was rejected in favor of claim-based balancing.
 
-## 1. Install (home node)
+## 1. Install (secondary node)
 
 On the node, as the service user:
 
@@ -32,7 +32,7 @@ bash /opt/headlesscode/scripts/install-cli.sh
 ```
 
 `gh` is not used by the watcher itself (it uses the GitHub REST API), but
-worker jobs invoke the GitHub CLI — install and authenticate it on the node
+worker jobs invoke the GitHub CLI; install and authenticate it on the node
 the same way as on the workstation.
 
 ## 2. Credentials (per machine, never copied)
@@ -91,7 +91,7 @@ runner ids would each consume the full cap independently.
 
 Lease tuning: `--claim-lease-ms` (default 120000, valid 30000..900000;
 env `HEADLESSCODE_CLAIM_LEASE_MS`). The poll interval must be at most half
-the lease so the watcher renews in time — the watcher rejects a longer
+the lease so the watcher renews in time; the watcher rejects a longer
 interval at startup.
 
 ## 5. Claim discipline
@@ -107,7 +107,7 @@ interval at startup.
   `--runner-id` because a single sweep cannot renew leases.
 - **Renewal failure is fail-closed.** When GitHub cannot confirm a renewal,
   the watcher stops local worker process groups where possible and keeps the
-  claim active — it never releases a claim it cannot prove is torn down.
+  claim active; it never releases a claim it cannot prove is torn down.
 
 ## 6. Stale-claim recovery
 
@@ -115,20 +115,20 @@ Expired active claims are **quarantined, not reassigned**: a runner may
 release only a reservation that never dispatched (`stage: reserved`,
 `release(..., { kind: "never-spawned" })`). Once a worker could have started,
 worktree markers (PID/PGID files, `.harness.done`, sandbox markers) are not
-trustworthy teardown proof — they live in worker-writable trees.
+trustworthy teardown proof because they live in worker-writable trees.
 
 Recovery procedure:
 
 1. Verify out of band that the old host's worker process groups are absent
    **and** any guest resources are gone. If the machine cannot be inspected,
-   leave the claim quarantined — do not infer teardown from lease expiry.
+   leave the claim quarantined; do not infer teardown from lease expiry.
 2. An authorized operator calls `GitHubIssueClaimStore.recoverExpired()`
    (see [`src/watcher/claims.ts`](../src/watcher/claims.ts)) with the current
    ref tip, runner id, nonce, epoch, operator login, bounded evidence text,
    and explicit terminal-state confirmation. The method rejects an unexpired
-   lease or a changed tip, and records the operator + evidence in the released
-   claim commit. That API records the operator's declaration — it cannot
-   independently prove remote teardown.
+   lease or a changed tip, and records the operator and evidence in the
+   released claim commit. That API records the operator's declaration; it
+   cannot independently prove remote teardown.
 
 See [Phase 5 watcher](./phase5-issue-watcher.md) § "Claim-based runner pool"
 for the full semantics.

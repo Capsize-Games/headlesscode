@@ -4,15 +4,16 @@
 a PostgreSQL queue, a shared S3-compatible artifact store, and fresh worker
 registrations connected to OpenShell gateways that cover the run's mutation and
 evaluation resource classes. The coordinator queues a sanitized baseline visible
-evaluation, candidate mutation
-snapshots, and candidate visible evaluations; workers run each job in a fresh
-OpenShell guest. The coordinator applies returned patches, calculates fitness,
-compares results with the baseline, and owns the archive and candidate
-selection. Full visible-test output is content-addressed in the object store;
-PostgreSQL keeps bounded previews and artifact references. Hidden evaluation
-remains disabled. Before baseline work or campaign admission, the coordinator
-requires fresh worker registrations for every resource class used by the run.
-OpenRouter mutation and proof calls require `REMOTE_API`; baseline and candidate
+evaluation, candidate mutation snapshots, and candidate visible evaluations;
+workers run each job in a fresh OpenShell guest. The coordinator applies
+returned patches, calculates fitness, compares results with the baseline, and
+owns the archive and candidate selection. Full visible-test output is
+content-addressed in the object store; PostgreSQL keeps bounded previews and
+artifact references. Hidden evaluation remains disabled.
+
+Before baseline work or campaign admission, the coordinator requires fresh
+worker registrations for every resource class used by the run. OpenRouter
+mutation and proof calls require `REMOTE_API`; baseline and candidate
 evaluation require `CPU`. A single worker may register both classes, or separate
 workers may provide them. A cloud mutation worker alone is insufficient.
 
@@ -52,7 +53,7 @@ public key, and its `sha256:<hex>` DER-SPKI pin. Pass them with
 `--evaluator-trusted-key-sha256`. Both key files must be regular files with
 mode `0600` or stricter and remain outside the repository, RSI archive, and
 candidate worktree. The public key and pin must come from the operator's trust
-configuration; the run does not establish its own trust.
+configuration; a run cannot bootstrap its own trust root.
 
 The seal binds the evaluator source and runtime inputs, base tree, effective
 commands and settings, evaluation output identities, and generation decisions.
@@ -99,23 +100,22 @@ Queue integration tests ran against disposable local PostgreSQL and RustFS
 services: 12 simulated worker identities contended for 100 queued jobs,
 exercised admission caps, and transferred a 20 MiB artifact. Four jobs first
 verified the initial admission cap; the remaining 96 were then drained
-concurrently. OpenShell mutation tests use
-a fake provider for isolation checks. A prior bounded local OpenShell run
-passed its visible checks but made no source change and was rejected. A
-2026-09-29 bounded two-candidate controller run completed against a temporary
-`clamp.js` fixture. The baseline passed 1/2 visible/regression trials; both
-candidates passed 2/2 and returned the same 764-byte patch. Two worker
-identities on the same `rsi-local` gateway held the candidate evaluation
-leases concurrently for an observed 4.008 seconds. This demonstrates
-controller fan-out and same-gateway OpenShell execution only; it does not
-qualify multiple gateways or hosts. At the time, `openshell gateway list`
-showed `rsi-local` reachable and `headlesscode-local` at
-`http://127.0.0.1:18080`; a TCP connection to that endpoint was refused, so no
-second live gateway was available. The fixture result does not establish
-general harness improvement. Hidden evaluation was not measured. One mutation
-attempt was retried; the saved error truncates
-before its terminal cause. The adversarial role and OpenShell break-test path
-are implemented but have not been exercised with a live review provider.
+concurrently. OpenShell mutation tests use a fake provider for isolation
+checks. A prior bounded local OpenShell run passed its visible checks but made
+no source change and was rejected.
+
+On 2026-09-29, a bounded two-candidate controller run completed against a
+temporary `clamp.js` fixture. The baseline passed 1/2 visible/regression
+trials; both candidates passed 2/2 and returned the same 764-byte patch. Two
+worker identities on the same `rsi-local` gateway held the candidate evaluation
+leases concurrently for 4.008 seconds, showing controller fan-out and
+same-gateway OpenShell execution only (not multi-gateway or multi-host
+operation; a second listed gateway at `http://127.0.0.1:18080` refused TCP
+connections). This fixture run is limited to `clamp.js` and does not show
+general harness improvement. Hidden evaluation was not measured, one retried
+mutation attempt's saved error truncated before its terminal cause, and the
+adversarial role and OpenShell break-test path have not yet run against a live
+review provider.
 
 The opt-in `adaptive-independent` compute policy evaluates the initial
 population independently, then admits at most one follow-up candidate when
@@ -388,8 +388,8 @@ measured usage, and cost for a qualified receipt. The broker sets the same
 random, job-scoped opaque value as OpenRouter's `session_id` and
 `prompt_cache_key` on each call in the job; guest-supplied cache hints are
 ignored. This lets repeated calls in a job use provider prompt caching without
-using campaign or job identifiers as cache keys. This configuration describes
-broker admission and accounting; it does not establish a live RSI result.
+using campaign or job identifiers as cache keys. This configuration covers
+broker admission and accounting only; no live RSI run is validated by it.
 
 Include `REMOTE_API` in `HEADLESSCODE_RSI_WORKER_RESOURCE_CLASSES` for workers
 that claim brokered calls; Ollama workers continue to claim `LOCAL_GPU`.
@@ -426,21 +426,21 @@ sum to no more than the total campaign ceiling. Keep all three values fixed
 for a run. If a role-scoped job spend limit is unset, the shared job limit
 applies. Each effective job limit must fit its role's campaign allocation;
 the broker rejects a job cap that exceeds that allocation. If a role-scoped
-total-token limit is unset, the shared total-token limit applies.
-The broker also accepts finite call, input-token, output-token,
-total-token, duration, and request/response-byte limits through the
-`HEADLESSCODE_RSI_OPENROUTER_MAX_*` variables. The duration deadline starts
-when the broker registers the job, before guest provisioning and execution, so
-setup time counts against the attempt bound. If a response has missing or
-ambiguous usage, the reservation stays charged and that job cannot qualify;
-the broker does not retry an ambiguous paid dispatch. Attempt receipts record
-the requested and returned model, token counts, provider cost, response digest,
-and authenticated denial counts grouped by status and reason. Denial summaries
-contain no request body or credential data; unauthenticated requests are not
-attributed to a job. Attempt receipts and RSI reports preserve these summaries;
-failed fleet mutations retain only the denial summary with accounting marked
-incomplete. Guest transcript counts remain observational and do not qualify
-proof.
+total-token limit is unset, the shared total-token limit applies. The broker
+also accepts finite call, input-token, output-token, total-token, duration,
+and request/response-byte limits through `HEADLESSCODE_RSI_OPENROUTER_MAX_*`.
+The duration deadline starts when the broker registers the job, before guest
+provisioning and execution, so setup time counts against the attempt bound.
+
+If a response has missing or ambiguous usage, the reservation stays charged
+and that job cannot qualify; the broker does not retry an ambiguous paid
+dispatch. Attempt receipts record the requested and returned model, token
+counts, provider cost, response digest, and authenticated denial counts grouped
+by status and reason. Denial summaries contain no request body or credential
+data, and unauthenticated requests are not attributed to a job. Attempt
+receipts and RSI reports preserve these summaries; failed fleet mutations
+retain only the denial summary with accounting marked incomplete. Guest
+transcript counts remain observational and do not qualify proof.
 
 The same-host development benchmark uses a file-backed spend ledger. A process
 crash can leave its exclusive ledger lock in place; the next run fails closed
@@ -587,8 +587,7 @@ CPU worker for paired evaluation. The prototype's training script expects a
 local Hugging Face checkpoint directory; model workers need the training image,
 `HEADLESSCODE_RSI_WORKER_RESOURCE_CLASSES=TRAINING_GPU,CPU`, and the local
 checkpoint path above. The training job requests one OpenShell GPU. Paired
-inference runs on CPU and fails closed when the checkpoint exceeds 2 GiB. For
-a finished run, invoke:
+inference runs on CPU and fails closed when the checkpoint exceeds 2 GiB.
 
 The OpenShell Docker gateway must allow caller driver configuration and host
 bind mounts for the checkpoint mount. A gateway administrator must enable
@@ -598,6 +597,8 @@ Host bind mounts expose gateway-host files inside guests; restrict gateway
 administration and use only the RSI provider's bounded read-only checkpoint
 mount. See NVIDIA's [gateway configuration reference](https://docs.nvidia.com/openshell/latest/reference/gateway-config)
 and [Docker driver mount guidance](https://docs.nvidia.com/openshell/latest/reference/sandbox-compute-drivers).
+
+For a finished run, invoke:
 
 ```sh
 npx tsx src/cli.ts rsi-train-model --repo . --archive-dir .headlesscode/rsi \

@@ -4,12 +4,12 @@
 
 `truncateHistory` in [`src/engine/loop.ts`](../src/engine/loop.ts) originally
 evicted the oldest messages in fixed batches once history exceeded a message
-count (`windowSize`). Evicted messages were **gone** — not summarized, not
+count (`windowSize`). Evicted messages were **gone**: not summarized, not
 compressed, just dropped. That was an acceptable stopgap for short sessions,
-but on a genuinely long session it is real information loss: the model loses
-earlier file reads, command outputs and decisions, and may re-derive them at
-full cost (`plans/read-file-cache.md` fixed the identical-repeat case but not
-the evicted-from-history case).
+but on a long session it causes real information loss: the model loses earlier
+file reads, command outputs, and decisions, and may re-derive them at full
+cost (read-file caching avoids identical repeat reads, but does not prevent
+eviction from history).
 
 Phase 3 context condensation replaces the *information loss* of that
 sliding window with a *token-budget-aware condensation pass*: when the last
@@ -25,18 +25,18 @@ fallback still bounds every request.
 
 ## How it works
 
-### Trigger — real token counts, not message counts
+### Trigger: real token counts, not message counts
 
 The loop already receives the provider's real `promptTokens` in every
-`LlmResponse.usage` and feeds it into `BudgetTracker` / `totalInputTokens`
-(workstream 3). The condensation trigger uses the **last request's actual
-prompt-token count** vs. a fraction of the model's real context window:
+`LlmResponse.usage` and feeds it into `BudgetTracker` and `totalInputTokens`.
+The condensation trigger uses the **last request's actual prompt-token count**
+against a fraction of the model's real context window:
 
 - **Context window**: resolved once per session from OpenRouter's
   `/api/v1/models/<id>/endpoints` (the same source the pricing table was
-  verified against — see [`src/llm/openrouter.ts`](../src/llm/openrouter.ts)'s
+  verified against; see [`src/llm/openrouter.ts`](../src/llm/openrouter.ts)'s
   `fetchModelContextWindow`), with an explicit `--context-window` override and
-  a conservative `DEFAULT_CONTEXT_WINDOW_TOKENS` (128000) fallback. The real
+  a conservative `DEFAULT_CONTEXT_WINDOW_TOKENS` (128,000) fallback. The real
   value is never hardcoded.
 - **Threshold fraction**: `DEFAULT_CONDENSE_THRESHOLD_FRACTION = 0.75`
   (configurable via `--condense-threshold`). See
@@ -46,14 +46,14 @@ prompt-token count** vs. a fraction of the model's real context window:
 
 ### The condensation call
 
-The oldest chunk (bounded by `computeCondenseCount` — see below) is sent to
+The oldest chunk (bounded by `computeCondenseCount`; see below) is sent to
 the model as a **2-message request** (`system` = `CONDENSE_SYSTEM_PROMPT`,
 `user` = the delimited transcript) with **no tools**. The returned summary is
-capped at `MAX_CONDENSED_MESSAGE_CHARS` (16000 chars); an empty or oversized
-summary is rejected (non-fatal fallback). The synthetic message is a
-`role: "user"` message — the only role that is always legal after a `tool`
-message and before an assistant turn (DeepSeek's official endpoint 400s on
-orphaned `tool` messages; see `truncateHistory`'s 2026-08-01 fix).
+capped at `MAX_CONDENSED_MESSAGE_CHARS` (16,000 chars); an empty or oversized
+summary is rejected (non-fatal fallback). The synthetic message uses
+`role: "user"`, the only role that is always legal after a `tool` message and
+before an assistant turn (DeepSeek's official endpoint returns HTTP 400 on
+orphaned `tool` messages).
 
 ### Which model summarizes
 
@@ -62,50 +62,49 @@ A cheaper model can be assigned two ways:
 
 1. `--condense-model <id>` flag.
 2. The `_condensation` key in
-   `<workspaceRoot>/.headlesscode/mode-models.json` (consulted BEFORE the
-   mode entry — its whole purpose is to override the session model for
-   condensation, so a file setting both `"code"` and `"_condensation"`
-   uses the cheap model; falls through to `mode` → `_default` — see
+   `<workspaceRoot>/.headlesscode/mode-models.json` (consulted before the
+   mode entry so a file setting both `"code"` and `"_condensation"` uses the
+   cheaper model; falls through to `mode` → `_default`; see
    [`src/config/mode-models.ts`](../src/config/mode-models.ts)'s `extraKeys`).
 
-The local-Ollama path from `plans/local-output-summarization.md` is NOT a
-dependency — this works standalone with a cloud model. It could be wired in
-later via the same `condenseModel` indirection.
+Local Ollama summarization is not a dependency; this works standalone with a
+cloud model and can reuse the same `condenseModel` indirection if wired in
+later.
 
 ### Tool-call-group boundary safety
 
 The condensation boundary never splits an assistant `tool_calls` message from
 its `tool` response messages. The shared helpers
-`computeEvictCount` / `skipOrphanedToolMessages` / `computeCondenseCount` in
+`computeEvictCount`, `skipOrphanedToolMessages`, and `computeCondenseCount` in
 [`src/engine/condense.ts`](../src/engine/condense.ts) enforce the same
 invariant for both the message-count fallback (`truncateHistory`) and the
-token-aware condensation path — one implementation, not two.
+token-aware condensation path (one implementation, not two).
 
-### Prefix stability / prompt caching (constraint 5)
+### Prefix stability and prompt caching
 
-Condensation happens INFREQUENTLY and the session's working message state is
-replaced with the condensed array. A `condensedUpTo` marker + the
-`MIN_CONDENSE_TAIL_GROWTH` guard mean the sent prefix
-(`[system, firstUser, summary, ...recent tail]`) stays **byte-identical
-across many subsequent calls** — the condensation equivalent of
-`truncateHistory`'s fixed-batch eviction — so provider-side prompt caching
-can accrue. The tail must re-grow past `MIN_CONDENSE_TAIL_GROWTH` (20)
-messages AND re-cross the token threshold before another condensation runs.
+Condensation happens infrequently and replaces the session's working message
+state with the condensed array. A `condensedUpTo` marker plus the
+`MIN_CONDENSE_TAIL_GROWTH` guard keep the sent prefix
+(`[system, firstUser, summary, ...recent tail]`) **byte-identical across many
+subsequent calls** (the condensation equivalent of `truncateHistory`'s
+fixed-batch eviction), so provider-side prompt caching can accrue. The tail
+must re-grow past `MIN_CONDENSE_TAIL_GROWTH` (20) messages and re-cross the
+token threshold before another condensation runs.
 
-### Cost accounting (constraint 2)
+### Cost accounting
 
 A successful condensation call's usage is fed into the **same**
-`BudgetTracker` + `totalInputTokens` / `totalOutputTokens` /
-`totalCachedTokens` as the main session (`recordCondensationUsage` in
+`BudgetTracker` and `totalInputTokens` / `totalOutputTokens` /
+`totalCachedTokens` counters as the main session (`recordCondensationUsage` in
 [`src/engine/loop.ts`](../src/engine/loop.ts)). A `BudgetExceededError` from
-that accounting aborts the session exactly like a main call's `record()` trip
-— condensation spend is never invisible.
+that accounting aborts the session just like a main call's `record()` trip, so
+condensation spend is never invisible.
 
 ### Failure contract (non-fatal)
 
 The condensation LLM call is an auxiliary subsystem. Any failure (timeout,
 provider error, empty/oversized summary) resolves to `null` and the session
-falls back to `truncateHistory` for that call — it never fails or blocks the
+falls back to `truncateHistory` for that call; it never fails or blocks the
 session. The single exception is a budget trip from the usage accounting,
 which is not non-fatal (see above).
 

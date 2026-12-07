@@ -31,28 +31,35 @@ other servers; failures are included in the system prompt and logger. Tool
 errors are returned as tool errors. Server clients are closed when the session
 ends, including setup-error paths.
 
-Supported: tool calls (per-server function tools), resources, and prompts.
-`mcp_list_resources` lists the resources one connected server advertises;
-`access_mcp_resource` reads a single resource URI through a named connected
-server (at most 100 resources per server). `mcp_list_prompts` lists the
-prompts one connected server advertises (name, description, arguments —
-metadata only, never template text); `mcp_get_prompt` renders one prompt
-through a named connected server with string arguments given as a JSON
-object (at most 100 prompts per server). All four are exposed to modes in
-the `mcp` tool group, respecting `allowedMcpServers`, and are registered
-only for unrestricted sessions (an explicit `tools` list never gains them).
-Prompt templates are a read-only discovery surface: the model sees metadata
-first and fetches a full template only on explicit request — prompt text is
-never spliced into the system prompt automatically. Safety
-bounds: the server name is the allow-list everywhere — naming
-an unconnected server fails instead of reaching any other server or host; prompt
-argument values must be strings, and required arguments are validated
-before any server call. Every resource read and every rendered prompt is truncated to 64K
-characters with the cut named. Server clients (tools, resources, and
-prompts alike) are closed when the session ends, including setup-error paths.
+## Supported capabilities
 
-MCP OAuth setup, per-tool approval, and interactive controls for
-enabling servers are not implemented.
+- **Tool calls:** per-server function tools, up to 100 tools per server.
+- **Resources:** `mcp_list_resources` lists the resources a connected server
+  advertises; `access_mcp_resource` reads one resource URI through a named
+  connected server (up to 100 resources per server).
+- **Prompts:** `mcp_list_prompts` lists the prompts a connected server
+  advertises (name, description, and argument metadata only, never template
+  text); `mcp_get_prompt` renders one prompt through a named connected server
+  with string arguments given as a JSON object (up to 100 prompts per server).
+
+All four resource and prompt tools are exposed to modes in the `mcp` tool group,
+respect `allowedMcpServers`, and are registered only for unrestricted sessions
+(sessions with an explicit `tools` allowlist never gain them). Prompt templates
+are a read-only discovery surface: the model inspects metadata first and fetches
+a full template only on explicit request, so prompt text is never spliced into
+the system prompt automatically.
+
+## Safety bounds and current limits
+
+- The server name is the allowlist everywhere: naming an unconnected server
+  fails instead of reaching another server or host.
+- Prompt argument values must be strings, and required arguments are validated
+  before any server call.
+- Every resource read and rendered prompt is truncated to 64K characters, with
+  the truncation noted in the output.
+- MCP OAuth setup, per-tool approval, and interactive controls for enabling
+  servers are not implemented.
+
 Configured server tools may read or change data according to that server's
 capabilities. HeadlessCode's own default command execution also runs with the
 user's privileges; see [Security](../SECURITY.md).

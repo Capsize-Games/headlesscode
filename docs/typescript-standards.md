@@ -1,6 +1,6 @@
 # TypeScript code standards (headlesscode)
 
-No fleet-wide TS size/complexity standard exists — HQ `standards/CAPSIZE_PROJECT_STANDARDS.md`
+No fleet-wide TS size/complexity standard exists: HQ `standards/CAPSIZE_PROJECT_STANDARDS.md`
 §4/§8 only fixes the toolchain (Prettier + ESLint via `typescript-eslint`,
 `tsc --noEmit`), and `capsize-commons/typescript/eslint.config.js` only adds
 `no-explicit-any` and `consistent-type-imports`. This file defines the
@@ -23,7 +23,7 @@ adoption is still open; until then match the surrounding code exactly.
 | Class | 200 lines (declaration span) | `class-lines` |
 | Function / method | 20 lines (body span) | `function-lines` |
 
-When a limit is reached, split the logic — extract a helper, move a class
+When a limit is reached, split the logic: extract a helper or move a class
 into its own file. Counts are source lines including blanks and comments.
 
 ## Structure and types (enforced)
@@ -40,7 +40,7 @@ into its own file. Counts are source lines including blanks and comments.
 ## Scope
 
 Checked: all `src/**/*.ts` except `src/vendor/**` (vendored upstream, kept
-verbatim). Tests follow the same rules — a 400-line test file is still a
+verbatim). Tests follow the same rules: a 400-line test file is still a
 400-line file; split the fixture or the suite.
 
 ## Baseline ratchet
@@ -49,7 +49,7 @@ verbatim). Tests follow the same rules — a 400-line test file is still a
 enforcement. The check passes only when the current violation set is a subset
 of the baseline (nothing new). Keys are content-anchored (file path + rule +
 hash of the offending line or declaration), not line-numbered, so inserting
-lines above a violation never trips the gate — but editing a flagged line
+lines above a violation never trips the gate, but editing a flagged line
 does count as new: fix it instead. When you fix a file, regenerate the
 baseline (`npm run check-standards -- --write-baseline`) in the same change
 so the ratchet tightens. Never add entries to the baseline by hand.
@@ -60,7 +60,7 @@ Arrow functions in expression position (inline callbacks) are exempt from
 
 ## Architecture (enforced via `npm run check-architecture`)
 
-Fewest lines for the most complexity — no repetition, no knots:
+Fewest lines for the most complexity (no repetition, no knots):
 
 | Finding | Rule id | Limit / meaning |
 |---|---|---|

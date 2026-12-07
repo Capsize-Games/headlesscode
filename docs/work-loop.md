@@ -62,5 +62,5 @@ restart with a new ledger and an operator-reviewed queue of remaining tasks.
 SIGINT or SIGTERM cancels the active phase. The driver is responsible for
 terminating its worker and retaining evidence during cleanup.
 
-This is an engineering repair loop. Accepted patches and task success do not
-establish a controlled multi-generation performance improvement.
+This is an engineering repair loop. Accepted patches and task success verify
+individual repairs, not controlled multi-generation performance improvement.

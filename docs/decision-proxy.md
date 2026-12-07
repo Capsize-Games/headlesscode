@@ -1,8 +1,8 @@
-# Decision-proxy agent — how the shipped subsystem works
+# Decision-proxy agent
 
 The decision-proxy (`src/decision-proxy/`) is an **LLM stand-in for the
-human on `ask_followup_question`** — and `switch_mode`, which shares the same
-escalation primitive. This doc describes what shipped and what the live
+human on `ask_followup_question`** (and `switch_mode`, which shares the same
+escalation primitive). This doc describes what shipped and what the live
 pilot measured.
 
 ## The problem
@@ -18,8 +18,8 @@ stalls 30 minutes per question or free-runs on ungrounded defaults.
 ## The mechanism
 
 A small process watches a workspace for `.harness.needs-decision` and writes
-`.harness.decision-answer` — **the exact file a human writes** — grounded in
-the session's ORIGINAL, verbatim task text. No change to `escalateDecision` /
+`.harness.decision-answer` (the exact file a human writes), grounded in
+the session's original, verbatim task text. No change to `escalateDecision` or
 `ask_followup_question` themselves: the proxy is an additive writer of the
 same answer file, so the existing timeout fallback stays untouched and
 remains the safety net.
@@ -44,18 +44,18 @@ npx tsx src/cli.ts decision-proxy \
 
 ### Three outcomes per question
 
-1. **answered** — the task text grounds a specific answer → write
+1. **answered:** the task text grounds a specific answer → write
    `[decision-proxy] <answer>`. The prefix distinguishes proxy-authored
-   answers from human ones in `harness.log` / the dashboard's
-   `decision_answered` event — the structural audit trail (no eval-test
-   suite was built; that was explicitly deferred).
-2. **uncertain** — the model reports it cannot ground an answer (or no task
-   text is available) → write NOTHING. The worker's poll keeps waiting and
-   today's timeout fallback fires exactly as with no proxy. No
+   answers from human ones in `harness.log` and the dashboard's
+   `decision_answered` event, providing the structural audit trail (no
+   eval-test suite was built; that was explicitly deferred).
+2. **uncertain:** the model reports it cannot ground an answer (or no task
+   text is available) → write nothing. The worker's poll keeps waiting and
+   the timeout fallback fires as it does with no proxy. There is no
    stakes-based gating: the proxy recognizes its own uncertainty and says so.
-3. **errored** — LLM failure/timeout or malformed response → write NOTHING.
-   Fail closed on parse ambiguity (non-JSON is never a license to answer),
-   fail open to today's behavior.
+3. **errored:** LLM failure, timeout, or malformed response → write nothing.
+   It fails closed on parse ambiguity (non-JSON is never a license to answer)
+   and falls back to the normal timeout behavior.
 
 Every question is logged with its outcome to
 `<workspace>/.headlesscode/decision-proxy.log`, so a session's decision
@@ -63,7 +63,7 @@ history is reconstructable after the fact.
 
 ### Answering well
 
-- **Original task text, verbatim** — never a paraphrase. Resolution per
+- **Original task text, verbatim** (never a paraphrase). Resolution per
   question: `--task` → `--task-file` → the orchestrator group's `task_file`
   (read from `<repo>/.worktrees/.orchestrator-state.json` when the watched
   workspace is one of the round's worktrees). Re-resolved per question so a
@@ -74,8 +74,8 @@ history is reconstructable after the fact.
 - **Transient-failure resilience**: retry the same one-shot prompt once
   (`MAX_PROXY_LLM_ATTEMPTS = 2`) and cap output at 4096 tokens. The reasoning
   model tested (`deepseek/deepseek-v4-flash-0731`) can return HTTP 200 with
-  empty final content when its reasoning eats the output budget — measured
-  2/5 live calls empty at 400 tokens, 0/4 at 4096. Empty errors carry a
+  empty final content when its reasoning eats the output budget (measured
+  2/5 live calls empty at 400 tokens, 0/4 at 4096). Empty errors carry a
   reasoning-vs-no-content diagnostic.
 - **Stale-marker guards**: the proxy verifies the marker is still current
   (same `askedAt`) before writing, and again right after. A marker that
@@ -95,15 +95,15 @@ worktree, 2-min decision timeout.
 | metric | baseline (no proxy) | with proxy |
 |---|---|---|
 | time to first question | ~5 min (exploration first) | ~5.5 min |
-| `needs-decision` → `decision-answer` | never — blocked the FULL 120,000 ms (2-min test timeout; **30-min production default**) then fell back to the ungrounded autonomous-decision error | **1.4–16.5 s** (one LLM call) |
+| `needs-decision` → `decision-answer` | never; blocked the full 120,000 ms (2-min test timeout; **30-min production default**) then fell back to the ungrounded autonomous-decision error | **1.4–16.5 s** (one LLM call) |
 | outcome | session stalled on the question; generic fallback | session continued on grounded input, incl. a `switch_mode` planning→architect approval |
 | abstention | n/a | deliberately tested: an unanswerable question (a memory-budget number the task never states) → abstained, wrote nothing in 1.4 s, logged as uncertain |
 | answer quality | n/a | calibration: 4/4 synthetic scoping questions answered correctly and specifically (1.4–3.4 s each) |
 
 Pilot fixes that shipped in the same round:
 
-1. **Empty LLM responses** → one-shot retry + 4096-token cap + diagnostic.
-2. **`[decision-proxy] approve` was denied by `switch_mode`** — the gate
+1. **Empty LLM responses:** one-shot retry + 4096-token cap + diagnostic.
+2. **`[decision-proxy] approve` was denied by `switch_mode`:** the gate
    matched the answer text from position 0; it now strips the audit prefix
    before the approve/deny match (answer still logged verbatim).
 
@@ -114,5 +114,5 @@ Pilot fixes that shipped in the same round:
 - No eval-test harness for calibration (deferred; the empty-response numbers
   above are the kind of evidence that would justify one later).
 - No new marker-file protocol (reuses the existing markers exactly).
-- No uwuchat wiring, and no multi-worktree fan-out yet — v1 is one
-  `--workspace` per process.
+- No uwuchat wiring, and no multi-worktree fan-out yet (v1 is one
+  `--workspace` per process).

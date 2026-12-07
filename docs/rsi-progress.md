@@ -40,8 +40,8 @@ qualification are not implemented.
   first-attempt error is truncated after iteration 6, so the terminal failure
   cause is unavailable.
 - No live multi-gateway fleet run has been validated. The local queue tests
-  simulate worker identities; they do not establish cross-host network or
-  gateway behavior.
+  simulate worker identities and do not cover cross-host network or gateway
+  behavior.
 - Hidden evaluation is disabled. Evaluation suites must remain unavailable to
   candidate guests, and no trusted hidden-evaluation service exists yet.
 - Fitness and paired baseline comparison run in the coordinator after visible
@@ -75,8 +75,8 @@ qualification are not implemented.
   evaluation is CPU-only and rejects checkpoints over 2 GiB. No live training
   run has been performed because there is no local Hugging Face checkpoint.
   The training image has been built; the local Ollama model is not a Hugging
-  Face checkpoint. This fixture smoke path does not establish generalized
-  model improvement or scale qualification.
+  Face checkpoint. This fixture smoke path checks only the three-row comparison,
+  not general model improvement or scale qualification.
 - PostgreSQL claims currently lock one queue-policy row while enforcing
   queue-wide admission limits. A disposable same-host PostgreSQL/RustFS load
   test first claimed and completed four jobs to verify admission, then drained

@@ -1,12 +1,11 @@
-# Phase 5 — GitHub issue watcher (fully automated intake)
+# Phase 5: GitHub issue watcher (automated intake)
 
-The dream pipeline entry point: file an issue with a specific label, a watcher
-picks it up, kicks off a headless session automatically — zero human action
-between "issue filed" and "work starts".
+File an issue with a configured label, and the watcher picks it up and starts a
+headless session automatically without manual intervention.
 
 This phase implements the **poll-based** watcher (project-plan Phase 5, spec
-sections 5.1–5.3). The webhook upgrade (5.4) is designed but deliberately not
-built as a server — see [Webhook upgrade path](#webhook-upgrade-path-spec-54).
+sections 5.1–5.3). The webhook upgrade (5.4) is designed but not built as a
+server; see [Webhook upgrade path](#webhook-upgrade-path-spec-54).
 
 ## Architecture
 
@@ -45,47 +44,46 @@ built as a server — see [Webhook upgrade path](#webhook-upgrade-path-spec-54).
 
 The watcher lives in [`src/watcher/`](../src/watcher/index.ts):
 
-- [`src/watcher/github.ts`](../src/watcher/github.ts) — the GitHub REST client
-  (native `fetch`): `ghApi()`, `listIssues()` (label filter, PR filtering,
-  pagination, `maxTotal` cap), `getIssue()`, lifecycle label/comment/close
-  operations, pull request lookup by head branch, `createGhClient()`.
-  Auth via `GH_TOKEN` / `GITHUB_TOKEN`; base URL override via
-  `GITHUB_API_BASE_URL` (tests/mocks). The token is **never logged** and never
-  written to state.
-- [`src/watcher/state.ts`](../src/watcher/state.ts) — the durable idempotency
-  state file (`.worktrees/.watcher-state.json` by default):
-  `loadWatcherState` / `saveWatcherState` / `markProcessed` / `isProcessed`.
-- [`src/watcher/watch.ts`](../src/watcher/watch.ts) — `watchIssues()`: the
-  poll loop, the per-sweep cap, write-ahead spawn, the injected `gh` /
-  `spawn` seams used by the unit tests, and `defaultSpawn()` which invokes
-  the **existing** `scripts/spawn-parallel-worktrees.sh` via `bash -c`
-  (identical pattern to `orchestrate`).
-- [`src/watcher/cli.ts`](../src/watcher/cli.ts) — the `watch` subcommand
+- [`src/watcher/github.ts`](../src/watcher/github.ts): the GitHub REST client
+  (native `fetch`), providing `ghApi()`, `listIssues()` (label filter, PR
+  filtering, pagination, `maxTotal` cap), `getIssue()`, lifecycle
+  label/comment/close operations, pull request lookup by head branch, and
+  `createGhClient()`. Auth via `GH_TOKEN` / `GITHUB_TOKEN`; base URL override
+  via `GITHUB_API_BASE_URL` (tests/mocks). The token is **never logged** and
+  never written to state.
+- [`src/watcher/state.ts`](../src/watcher/state.ts): the durable idempotency
+  state file (`.worktrees/.watcher-state.json` by default), with
+  `loadWatcherState`, `saveWatcherState`, `markProcessed`, and `isProcessed`.
+- [`src/watcher/watch.ts`](../src/watcher/watch.ts): `watchIssues()`, covering
+  the poll loop, per-sweep cap, write-ahead spawn, injected `gh` / `spawn`
+  seams for unit tests, and `defaultSpawn()`, which invokes the existing
+  `scripts/spawn-parallel-worktrees.sh` via `bash -c` (matching `orchestrate`).
+- [`src/watcher/cli.ts`](../src/watcher/cli.ts): the `watch` subcommand
   (thin dispatch from [`src/cli.ts`](../src/cli.ts)).
 
 ### Fan-out semantics (spec 5.2)
 
-Each newly-seen issue becomes **one batch**: `splitIssues([issue])` produces
-the worktree group(s) (the orchestration heuristics — a single issue can in
-principle fan out into multiple parallel worktrees if it's large), the batch's groups
-are recorded in the state entry, and the batch is spawned as one
+Each newly seen issue becomes **one batch**: `splitIssues([issue])` produces
+the worktree group(s) using the orchestration heuristics (a single issue can
+fan out into multiple parallel worktrees if large), the batch's groups are
+recorded in the state entry, and the batch is spawned as one
 `spawn-parallel-worktrees.sh` invocation with `name:offset:task-file` triples
-under `plans/parallel-tasks/` (the same task-file builder `orchestrate`
-uses — the watcher reuses it via `writeTaskFiles`, it does not duplicate it).
+under `plans/parallel-tasks/` (reusing `writeTaskFiles` from `orchestrate`
+rather than duplicating it).
 
 Bursts are bounded by `--max-per-sweep` (default 5): a label storm landing N
 issues at once spawns at most N worktrees per sweep; the remainder are
 recorded as `pending` and picked up on subsequent sweeps.
 
 **Phase 6 global cap** (`--max-concurrent-sessions`, default
-`$HEADLESSCODE_MAX_CONCURRENT_SESSIONS` or 3) bounds the TOTAL fleet, not just
+`$HEADLESSCODE_MAX_CONCURRENT_SESSIONS` or 3) bounds the total fleet, not just
 one sweep: before spawning, the watcher counts orchestrator groups in
-`spawned`/`running` + watcher entries in `spawned` across the durable state
+`spawned`/`running` plus watcher entries in `spawned` across the durable state
 files and caps the sweep at `maxConcurrentSessions − active`. Issues beyond the
-cap stay `pending` (same durable deferral as maxPerSweep overflow) and are
-spawned on a later sweep once slots free up. Effective new spawns per sweep =
-`min(maxPerSweep, maxConcurrentSessions − active)` — see
-[`docs/phase6-cloud.md`](./phase6-cloud.md) §3.
+cap stay `pending` (the same durable deferral as `maxPerSweep` overflow) and
+are spawned on a later sweep once slots free up. Effective new spawns per sweep
+are `min(maxPerSweep, maxConcurrentSessions − active)` (see
+[`docs/phase6-cloud.md`](./phase6-cloud.md) §3).
 
 ## Idempotency guarantees (spec 5.3)
 
@@ -94,8 +92,8 @@ spawned on a later sweep once slots free up. Effective new spawns per sweep =
 The critical crash window is *between the spawn command and the state write*.
 The watcher closes it by persisting **before** spawning:
 
-1. `markProcessed(state, { …, status: "spawned", groups, spawnedAt })` +
-   `saveWatcherState()` — durable **before** the spawn command runs;
+1. `markProcessed(state, { ..., status: "spawned", groups, spawnedAt })` and
+   `saveWatcherState()` persist durably **before** the spawn command runs;
 2. spawn;
 3. For ordinary issues, record the spawn result. For `headlesscode-job`, a
    successful spawn remains `spawned`; a later poll records `done` or `failed`
@@ -105,7 +103,7 @@ The watcher closes it by persisting **before** spawning:
 Consequences:
 
 - A crash between steps 2 and 3 leaves a `spawned` entry; the next restart
-  treats it as processed — **a double-spawn is impossible**.
+  treats it as processed, so **a double-spawn is impossible**.
 - A crash between steps 1 and 2 leaves a `spawned` entry with no worktrees
   (the process died before the spawn). This is the safe failure direction
   (never duplicate work); the orphaned entry is visible in the state file
@@ -126,19 +124,20 @@ dispatch.
 After detached dispatch, the watcher keeps a `headlesscode:running` label and
 reserves the worktrees against its concurrency limit. Each dispatch receives a
 random attempt ID. On Linux, a detached supervisor starts the worker wrapper
-behind a pipe gate, records its process group and `/proc` start time in a
+behind a pipe gate and records its process group and `/proc` start time in a
 private receipt directory outside the worktrees. The launcher validates that
 identity and writes a matching acknowledgment before the supervisor releases
-the worker. A missing or mismatched acknowledgment leaves the task gated while
+the worker; a missing or mismatched acknowledgment leaves the task gated while
 the supervisor kills and verifies removal of its process group.
-The supervisor waits for the wrapper's actual child exit status and for the
-process group to disappear before writing an attempt-bound completion receipt.
-A later continuous poll requires matching receipts and a verified-absent
-process group before it reports a terminal result. Worktree
+
+The supervisor then waits for the wrapper's actual child exit status and for
+the process group to disappear before writing an attempt-bound completion
+receipt. A later continuous poll requires matching receipts and a
+verified-absent process group before reporting a terminal result. Worktree
 `.harness.done` and `.harness.exit` files are diagnostics only. Missing,
-malformed, stale, or unverifiable identity evidence leaves the job running.
-On systems without the required process identity checks, jobs remain running
-for operator investigation rather than being closed from marker files.
+malformed, stale, or unverifiable identity evidence leaves the job running. On
+systems without the required process identity checks, jobs remain running for
+operator investigation rather than being closed from marker files.
 
 When all exit codes are zero, the watcher
 posts one bounded result summary, links only pull requests found for the exact
@@ -169,16 +168,16 @@ claim recovery procedure.
 
 ### Restart safety
 
-`watchIssues()` loads the state file at startup and continues from disk —
-`runOnce` in cron, a full process restart, or a kill -9 mid-sweep all resume
-without re-spawning already-processed issues. The unit + e2e suites simulate
+`watchIssues()` loads the state file at startup and continues from disk, so
+`runOnce` in cron, a full process restart, or a `kill -9` mid-sweep all resume
+without re-spawning already-processed issues. The unit and e2e suites simulate
 restarts by re-running against the same state file.
 
 ### Label-removed behavior
 
 The target label that triggered an issue is recorded on its state entry. If
 the label is later removed from the issue, the entry persists and the watcher
-still treats the issue as processed — **it will not respawn**.
+still treats the issue as processed and **will not respawn**.
 
 ### Failed spawns
 
@@ -271,7 +270,7 @@ npx tsx src/cli.ts orchestrate --repo <path> --issue 42 --qa --deploy
 ```bash
 export GH_TOKEN=ghp_...                      # scoped to the issue operations this watcher uses
 npx tsx src/cli.ts watch \
-  --owner my-org --repo ~/Projects/my-repo \
+  --owner my-org --repo /path/to/my-repo \
   --label needs-agent --run-once --max-per-sweep 3
 ```
 
@@ -325,17 +324,18 @@ the next acquisition increments the epoch and cannot reuse an old claim.
 Runner-pool mode requires continuous operation; `--run-once` is rejected
 because it cannot renew leases. The default lease is 120 seconds and the
 default poll interval is 60 seconds. The watcher rejects a poll interval above
-half the configured lease so a renewal is scheduled with time remaining.
-When GitHub cannot confirm a renewal, the watcher stops local worker process
-groups where possible and keeps the claim active. Claims for dispatched
-workers are never released from PID, PGID, completion, or sandbox markers:
-those markers live in worker-writable worktrees and cannot prove that a
-detached process or guest is absent. Completed or failed dispatched claims
-remain quarantined and count against capacity until the lease expires and an
-operator independently confirms teardown through `recoverExpired()`.
-Expiration does not stop a detached process or permit automatic takeover. Do
-not recover an expired claim or remove its ref while the old worker or guest
-may still run.
+half the configured lease so a renewal is scheduled with time remaining. When
+GitHub cannot confirm a renewal, the watcher stops local worker process groups
+where possible and keeps the claim active.
+
+Claims for dispatched workers are never released from PID, PGID, completion, or
+sandbox markers: those markers live in worker-writable worktrees and cannot
+prove that a detached process or guest is absent. Completed or failed
+dispatched claims remain quarantined and count against capacity until the lease
+expires and an operator independently confirms teardown through
+`recoverExpired()`. Expiration does not stop a detached process or permit
+automatic takeover. Do not recover an expired claim or remove its ref while the
+old worker or guest may still run.
 
 Each machine needs its own continuously running watcher, a local clone of the
 same repository, Node.js 22.19 or newer, Git, and the repository dependencies
@@ -366,23 +366,24 @@ ExecStart=/usr/bin/npx --prefix /opt/headlesscode tsx /opt/headlesscode/src/cli.
 ```
 
 Set `HEADLESSCODE_RUNNER_ID` and `HEADLESSCODE_RUNNER_ASSIGNEE` instead of the
-two flags if those values belong in the protected environment file. Give the
-workstation a different runner id. Keep one runner-pool watcher per machine;
-the per-machine cap cannot be coordinated by two local watcher processes with
-different runner ids. The watcher takes an exclusive lock under
-`$XDG_STATE_HOME/headlesscode` (or
-`~/.local/state/headlesscode`) and refuses to remove a stale lock
-automatically. If a claim expires, first verify the old process groups are
-absent on the original machine. If the machine cannot be inspected, leave the
-claim quarantined; do not infer teardown from lease expiry alone. After
+two flags if those values belong in the protected environment file. Give each
+machine a distinct runner id, and run only one runner-pool watcher per machine:
+the per-machine cap cannot be coordinated across two local watcher processes
+with different runner ids. The watcher takes an exclusive lock under
+`$XDG_STATE_HOME/headlesscode` (or `~/.local/state/headlesscode`) and refuses
+to remove a stale lock automatically.
+
+If a claim expires, first verify the old process groups are absent on the
+original machine; if the machine cannot be inspected, leave the claim
+quarantined rather than inferring teardown from lease expiry alone. After
 out-of-band confirmation that the old host's worker groups and guest resources
 are gone, an authorized operator can call
 `GitHubIssueClaimStore.recoverExpired()` from `src/watcher/claims.ts` with the
 current ref tip, runner id, nonce, and epoch. The method rejects an unexpired
 lease or a changed tip and records the operator login and supplied evidence in
-the released claim commit. That API records the operator's declaration; it
-cannot independently inspect or prove remote teardown. Never use it when the
-old host or guest state is uncertain.
+the released claim commit. That API records the operator's declaration and
+cannot independently prove remote teardown; never use it when the old host or
+guest state is uncertain.
 
 ### Dry-run (CI / no-token validation)
 
@@ -390,12 +391,12 @@ After making `GH_TOKEN` available through the shell's protected environment,
 run:
 
 ```bash
-npx tsx src/cli.ts watch --owner my-org --repo ~/Projects/my-repo \
+npx tsx src/cli.ts watch --owner my-org --repo /path/to/my-repo \
   --label needs-agent --dry-run --run-once
 ```
 
-Prints the split plan per new issue (group names + task files), spawns
-nothing, and writes no state. It still requires a token for `listIssues` — a
+Prints the split plan per new issue (group names and task files), spawns
+nothing, and writes no state. It still requires a token for `listIssues`; a
 missing token is a clear error, not a silent skip.
 
 ### Sizing
@@ -409,8 +410,8 @@ missing token is a clear error, not a silent skip.
 ## Webhook upgrade path (spec 5.4)
 
 The poll loop is the simple, dependency-free starting point. The natural
-upgrade is a GitHub webhook reacting to `issues.labeled` in real time — but
-this phase deliberately **does not build a server**; the design is:
+upgrade is a GitHub webhook reacting to `issues.labeled` in real time. This
+phase **does not build a server**; the planned design is:
 
 - **Endpoint**: `POST /hooks/github` receiving GitHub's `issues.labeled` event
   (`X-GitHub-Event: issues`), verified by `X-Hub-Signature-256` HMAC against a
@@ -418,13 +419,13 @@ this phase deliberately **does not build a server**; the design is:
 - **Payload → work**: `payload.issue` (only when `payload.action ==
   "labeled"` and the label name matches the target label) is converted into
   the same `GitHubIssue` shape the poll path uses and handed to the **same
-  processing function** — `splitIssues([issue])` → write-ahead state entry →
-  `defaultSpawn(...)`. The webhook handler would be a thin adapter; all of the
-  idempotency/fan-out/cap logic is unchanged.
+  processing function** (`splitIssues([issue])` → write-ahead state entry →
+  `defaultSpawn(...)`). The webhook handler would be a thin adapter; all
+  idempotency, fan-out, and cap logic stays unchanged.
 - **Why the state file still matters**: webhooks are at-least-once. The same
-  write-ahead + `isProcessed` check that makes the poll loop idempotent makes
-  a webhook receiver idempotent too — a duplicated delivery of the same
-  `labeled` event is just another sweep that skips the issue.
+  write-ahead and `isProcessed` check that makes the poll loop idempotent makes
+  a webhook receiver idempotent too, so a duplicate `labeled` delivery simply
+  skips the issue.
 - **Ordering**: poll and webhook can coexist (webhook = fast path, poll =
   reconciliation). Both funnel through `watchIssues`'s per-issue processing,
   so the state file remains the single source of truth.
@@ -444,9 +445,9 @@ this phase deliberately **does not build a server**; the design is:
   restart), [`src/watcher/__tests__/watch.test.ts`](../src/watcher/__tests__/watch.test.ts)
   (scenarios A–F: spawn once, idempotent skip, cap/pending, failure/retry,
   dry-run, abort).
-- E2E: [`scripts/e2e-phase5/run.sh`](../scripts/e2e-phase5/run.sh) + a fake
+- E2E: [`scripts/e2e-phase5/run.sh`](../scripts/e2e-phase5/run.sh) plus a fake
   GitHub server ([`scripts/e2e-phase5/mock-github.mjs`](../scripts/e2e-phase5/mock-github.mjs)).
   The e2e **stubs the spawner** via `HEADLESSCODE_SPAWN_SCRIPT` (a script that
-  creates `.worktrees/<name>/` + a `.spawn-invoked` marker) so it can assert
-  state transitions + spawn invocation without creating real git worktrees or
-  launching LLM workers — the real spawner is covered by the Phase 2 e2e.
+  creates `.worktrees/<name>/` and a `.spawn-invoked` marker) so it can assert
+  state transitions and spawn invocation without creating real git worktrees or
+  launching LLM workers (the real spawner is covered by the Phase 2 e2e).

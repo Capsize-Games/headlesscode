@@ -70,8 +70,8 @@ The managed check last reported the loopback supervisor healthy. An earlier
 check found the supervisor stopped even though its `@reboot` entry remained;
 the supported installer restarted the existing managed singleton, and the next
 managed check passed. Reboot recovery has not been exercised, so the cron entry
-is not evidence of a successful reboot test. The API is a control surface; its
-health does not establish that a repository worker is ready or running.
+is not evidence of a successful reboot test. The API is a control surface; a healthy API check only confirms the loopback
+service is up, not that any repository worker is ready or running.
 
 At the latest recorded campaign check, legacy global admission was ON at epoch
 20. The separate Curl repository campaign remained disabled and blocked on

@@ -22,7 +22,7 @@ inference: { host: openrouter.ai, port: 443 }
 evidence:
   transport: unix
   required: true
-  socketPath: /home/worker/.local/share/headlesscode/evidence.sock
+  socketPath: /var/lib/headlesscode/evidence.sock
   guestPath: /run/headlesscode/evidence.sock
   publicKeyPath: collector-public.pem
   publicKeyGuestPath: /etc/headlesscode/collector.pem
@@ -32,7 +32,7 @@ externalControls: { emergencyStop: required, emergencyControllerIdentity: operat
 
 The profile policy must explicitly set `filesystem_policy.include_workdir: false`, `landlock.compatibility: hard_requirement`, and non-root `process.run_as_user` and `process.run_as_group`. Its writable paths are limited to `/tmp`, `/dev/null`, `/workspace`, `/result`, `/opt/headlesscode-data/checkpoints`, and the configured evidence socket target. It must expose the pinned evidence key and supervisor-created runtime config read-only. Worker network policy contains only the configured inference endpoint with `enforcement: enforce`; evaluation policy contains no endpoints. Unknown writable paths, wildcards, symlinked or overlapping control paths, mutable profile digests, and mismatched runtime identity fail closed.
 
-Before sandbox creation, HeadlessCode verifies the OpenShell CLI version and healthy gateway identity, then snapshots the exact reviewed policy bytes in private scratch storage. It passes a serialized resolved profile to the worker dispatcher; the dispatcher validates that immutable snapshot rather than reading the operator profile again. After creation it inspects the sandbox image and loaded effective policy before starting the task. Each worker host process starts an emergency controller with the reviewed identity and a separate control-state directory, then supplies its per-session evidence capability as a read-only runtime file. Contained launch checks the controller's actual identity and running state; profile declarations alone do not establish that external controls are active. Collector signing keys and storage paths remain on the host. The scoped append capability is available to the guest only through the read-only runtime file.
+Before sandbox creation, HeadlessCode verifies the OpenShell CLI version and healthy gateway identity, then snapshots the exact reviewed policy bytes in private scratch storage. It passes a serialized resolved profile to the worker dispatcher; the dispatcher validates that immutable snapshot rather than reading the operator profile again. After creation it inspects the sandbox image and loaded effective policy before starting the task. Each worker host process starts an emergency controller with the reviewed identity and a separate control-state directory, then supplies its per-session evidence capability as a read-only runtime file. Contained launch checks the controller's actual identity and running state; profile declarations alone do not verify that external controls are active. Collector signing keys and storage paths remain on the host. The scoped append capability is available to the guest only through the read-only runtime file.
 
 ## Provisioning supervisor services
 

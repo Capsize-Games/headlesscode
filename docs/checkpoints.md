@@ -1,8 +1,8 @@
-# Checkpoints — shadow-git undo layer
+# Checkpoints: shadow-git undo layer
 
 HeadlessCode checkpoints snapshot the workspace into a hidden
-**shadow git repository** — separate from any real git repo the workspace
-happens to have — so a bad edit (or a whole bad run) can be reverted without
+**shadow git repository** (separate from any real git repo the workspace
+happens to have), so a bad edit or a bad run can be reverted without
 touching the user's own commits, branches, or index.
 
 ## Mechanism
@@ -11,26 +11,26 @@ A "checkpoint" is a commit in a shadow git repo whose `core.worktree` points
 at the real workspace. Two things fall out of that:
 
 - **It never interferes with the target repo's own git state.** The shadow
-  repo has its own `.git`, its own commits, its own branch — the target
-  repo's `git status`/`git log`/`git add` are completely unaffected.
-- **Restoring a checkpoint actually reverts real files.** `restore` runs
+  repo has its own `.git`, its own commits, and its own branch; the target
+  repo's `git status`, `git log`, and `git add` are unaffected.
+- **Restoring a checkpoint reverts real files.** `restore` runs
   `git reset --hard <hash>` + `git clean -f -d -f` against the shadow repo,
-  which — because `core.worktree` is the real workspace — checks that
-  commit's file contents out onto the real files.
+  which checks that commit's file contents out onto the real workspace files
+  because `core.worktree` points at the workspace.
 
 `RepoPerTaskCheckpointService` and `ShadowCheckpointService` implement this
 mechanism for non-interactive sessions. See the source inventory in
 [ATTRIBUTION.md](../ATTRIBUTION.md).
 
-### Storage location — outside the workspace, always
+### Storage location (always outside the workspace)
 
 The shadow repo for a session lives at
 `<checkpointDir>/tasks/<taskId>/checkpoints`, where `checkpointDir` defaults
 to the central data store's **`~/.local/share/headlesscode/checkpoints`**
 (see `src/project-store.ts`; the old `~/.headlesscode/checkpoints` is
 migrated there once on first use, and `headlesscode migrate` runs the same
-migration explicitly) — **not** inside the workspace being tracked, and this
-is enforced: `createCheckpointService` throws if `checkpointDir` resolves
+migration explicitly). It is **never** stored inside the workspace being
+tracked, and `createCheckpointService` throws if `checkpointDir` resolves
 inside `workspaceRoot`.
 
 This is a deliberate deviation from a workspace-local
@@ -40,28 +40,29 @@ worktree they track:
 
 - `stageAll()` (used by init/save/diff) runs `git add` with `cwd` set to the
   shadow dir itself. If the shadow dir is nested inside the workspace, the
-  `.` pathspec resolves relative to that nested `cwd` — so it only ever
-  matches the shadow dir's own (nearly empty) contents, never the rest of
-  the workspace, and every checkpoint silently becomes an empty commit. This
-  harness patches `stageAll` to use `git add -A` (which resolves against the
-  repo root regardless of `cwd`) as defense in depth, but that alone doesn't
-  make nesting safe — see the next point.
+  `.` pathspec resolves relative to that nested `cwd`, so it only matches the
+  shadow dir's own (nearly empty) contents, never the rest of the workspace,
+  and every checkpoint silently becomes an empty commit. This harness patches
+  `stageAll` to use `git add -A` (which resolves against the repo root
+  regardless of `cwd`) as defense in depth, but that alone does not make
+  nesting safe (see the next point).
 - `restore()` runs `git clean -f -d -f` against the workspace. If the shadow
   dir is nested inside the workspace, git considers the shadow dir untracked
-  clutter (a git repo doesn't track its own `.git`) and **deletes it,
-  including its own `.git` directory** — destroying the checkpoint history
+  clutter (a git repo does not track its own `.git`) and **deletes it,
+  including its own `.git` directory**, destroying the checkpoint history
   mid-restore.
 
 Because the default checkpoint dir is global (under the user's home
 directory) rather than per-target-repo, there is nothing to add to a target
-repo's `.gitignore` — unlike `.worktrees/` (see `docs/phase2-orchestration.md`),
-checkpoint storage never lives inside a repo you're working on. Each
-session's shadow repo is namespaced by a random session id, so unrelated
-workspaces/sessions never collide.
+repo's `.gitignore`. Unlike `.worktrees/` (see
+[`docs/phase2-orchestration.md`](./phase2-orchestration.md)), checkpoint
+storage never lives inside a repo you are working on. Each session's shadow
+repo is namespaced by a random session id, so unrelated workspaces and
+sessions never collide.
 
 Override the location with `--checkpoint-dir <path>` (must also be outside
-the workspace) if you want checkpoints somewhere other than the default —
-e.g. a shared cache volume in a container.
+the workspace) if you want checkpoints somewhere other than the default, such
+as a shared cache volume in a container.
 
 ## When checkpoints run
 
@@ -72,13 +73,13 @@ Checkpoints are **on by default** for a normal (edit-capable) session:
   one tool call**. Granularity is per-turn, not per-file-write.
 
 Checkpoints are **skipped entirely** for read-only sessions (the reviewer and
-QA modes use executors with no `write_to_file` registered — there's nothing
+QA modes use executors with no `write_to_file` registered, so there is nothing
 to checkpoint) and can be disabled explicitly with `--no-checkpoints`.
 
 Checkpoint failures are always **non-fatal**: any error (git not installed, a
-nested git repo detected in the workspace, a save/restore failure) is logged
-as a warning and disables checkpoints for the rest of that session — it never
-fails the run.
+nested git repo detected in the workspace, or a save/restore failure) is logged
+as a warning and disables checkpoints for the rest of that session without
+failing the run.
 
 ## CLI usage
 
@@ -95,11 +96,11 @@ recently active session for `--workspace` (by scanning shadow repos under
 picking the newest); pass `--task-id <id>` to target a specific session.
 
 ```
-headlesscode checkpoints --workspace ~/code/myrepo list
+headlesscode checkpoints --workspace /path/to/repo list
   a1b2c3d4e5f6  2026-07-31T10:00:00-06:00  Task: <id>, Time: 1753...
   ...
 
-headlesscode checkpoints --workspace ~/code/myrepo restore a1b2c3d4e5f6
+headlesscode checkpoints --workspace /path/to/repo restore a1b2c3d4e5f6
   Restored workspace to checkpoint a1b2c3d4e5f6
 ```
 
@@ -128,6 +129,6 @@ const entries = await service.list() // oldest-first: { hash, date, message }
 const changes = await service.diff({ from: hash }) // per-file before/after content
 ```
 
-`service.ts` does not swallow errors — callers are expected to wrap calls in
-try/catch and treat failures as non-fatal, exactly like `HeadlessSession`
+`service.ts` does not swallow errors; callers are expected to wrap calls in
+try/catch and treat failures as non-fatal, just as `HeadlessSession`
 does internally (see `src/engine/loop.ts`).

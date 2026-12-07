@@ -19,4 +19,4 @@ developer pauses retain their documented behavior.
 
 The issues define failure behavior, required tests, integration ownership, and
 the live runtime checks needed before making deployment claims. Passing mock
-gateway tests alone does not establish live containment or multi-host operation.
+gateway tests alone does not verify live containment or multi-host operation.
