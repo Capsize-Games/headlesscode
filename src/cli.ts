@@ -72,6 +72,12 @@ import type { RsiCliEntrypoint } from "./rsi-cli-contract.js"
 
 const VERSION = (JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version
 
+const QUALIFICATION_SKILLS: SkillRegistry = {
+	skills: [], problems: [],
+	get: () => undefined, activate: () => undefined,
+	readReference: () => { throw new Error("skills disabled") },
+}
+
 interface CliOptions {
 	mode: string
 	task?: string
@@ -1763,7 +1769,8 @@ export async function main(argv: string[] = process.argv.slice(2), hooks?: CliRu
 			signal: hooks?.signal && emergencyControl?.signal ? AbortSignal.any([hooks.signal, emergencyControl.signal]) : hooks?.signal ?? emergencyControl?.signal,
 			onMessage: hooks?.onMessage,
 			eventHook: hooks?.onEvent,
-			skillRegistry: hooks?.skillRegistry,
+			skillRegistry: options.publishedAdvisoryQualification
+				? QUALIFICATION_SKILLS : hooks?.skillRegistry,
 			...(evidenceRuntime ? { sessionId: evidenceRuntime.sessionId, evidenceJournal: evidenceRuntime.evidenceJournal, evidenceRequired: evidenceRuntime.evidenceRequired } : {}),
 			// Opt-in local exploration phase (default OFF). Flag OR env var — the
 			// phase itself resolves the remaining HEADLESSCODE_LOCAL_EXPLORE_*

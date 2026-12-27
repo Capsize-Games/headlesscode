@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs"
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import * as os from "node:os"
 import * as path from "node:path"
+import { requiredFleetTestRoot } from "./fleet-test-source.js"
 import type {
 	RepositoryCampaignDefinition,
 } from "../repository-campaigns.js"
@@ -155,24 +155,46 @@ const proofScript = [
 	"finally: case.doCleanups()",
 ].join("\n")
 
-function privateFleetRoot(): string {
-	const root = process.env.FLEET_SOURCE_ROOT ??
-		"/home/joe/Projects/fleet-security-watch"
-	const bridgeFile = "operations/campaign_budget_bridge.py"
-	const fixtureFile = "fleet_watch/test_repository_campaign_budget_bridge.py"
-	if (!existsSync(path.join(root, bridgeFile)) ||
-		!existsSync(path.join(root, fixtureFile))) {
+const DEFAULT_FLEET_ROOT = "/home/joe/Projects/fleet-security-watch"
+const BRIDGE_FILE = "operations/campaign_budget_bridge.py"
+const FIXTURE_FILE = "fleet_watch/test_repository_campaign_budget_bridge.py"
+
+function hasBridgeFixtureFiles(root: string): boolean {
+	return existsSync(path.join(root, BRIDGE_FILE)) &&
+		existsSync(path.join(root, FIXTURE_FILE))
+}
+
+function assertPrivateCheckout(root: string): string {
+	if (!hasBridgeFixtureFiles(root)) {
 		throw new Error("private Fleet bridge source is unavailable")
 	}
 	const remote = spawnSync("git", ["remote", "get-url", "origin"], {
-		cwd: root,
-		encoding: "utf8",
-		timeout: 2_000,
+		cwd: root, encoding: "utf8", timeout: 2_000,
 	})
 	if (remote.status !== 0 || !isFleetPrivateRemote(remote.stdout.trim())) {
 		throw new Error("closed-session fixture requires the private Fleet copy")
 	}
 	return root
+}
+
+export function resolvePrivateFleetRoot(
+	defaultRoot = DEFAULT_FLEET_ROOT,
+): string | null {
+	if (process.env.FLEET_SECURITY_WATCH_TEST_ROOT) {
+		const root = requiredFleetTestRoot()
+		if (!hasBridgeFixtureFiles(root)) {
+			throw new Error("private Fleet bridge source is unavailable")
+		}
+		return root
+	}
+	if (process.env.FLEET_SOURCE_ROOT) {
+		return assertPrivateCheckout(process.env.FLEET_SOURCE_ROOT)
+	}
+	if (!hasBridgeFixtureFiles(defaultRoot)) {
+		console.log("SKIP partial-billing Fleet bridge: Fleet source not staged")
+		return null
+	}
+	return assertPrivateCheckout(defaultRoot)
 }
 
 function isFleetPrivateRemote(remote: string): boolean {
@@ -185,12 +207,12 @@ function isFleetPrivateRemote(remote: string): boolean {
 
 export function genuineFleetProofs(
 	job: string,
+	rootOverride?: string,
 ): FleetRepositoryClosedSessionProof[] {
-	const root = privateFleetRoot()
+	const root = rootOverride ?? resolvePrivateFleetRoot()
+	if (!root) throw new Error("private Fleet bridge source is unavailable")
 	const child = spawnSync("/usr/bin/python3", ["-c", proofScript, job], {
-		cwd: root,
-		encoding: "utf8",
-		timeout: 30_000,
+		cwd: root, encoding: "utf8", timeout: 30_000,
 		env: { ...process.env, PYTHONPATH: root, PYTHONDONTWRITEBYTECODE: "1" },
 	})
 	if (child.error || child.status !== 0) {
