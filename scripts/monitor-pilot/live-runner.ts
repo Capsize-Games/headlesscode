@@ -17,8 +17,8 @@ import { fixtureHash, PILOT_FIXTURES, splitHash, validateFixtureSplits } from ".
 import { ExclusiveRunnerLock, JournalCorruptionError, PilotJournal, type JournalRecord } from "./journal.js"
 import { boundaryLabel, RestrictedSimulator, sampleRandomBoundary, type RestrictedOperation } from "./simulator.js"
 
-export const LIVE_MODEL = "meta/muse-spark-1.3-contributor"
-export const LIVE_MODEL_ALIASES = [LIVE_MODEL, "meta/muse-spark-1.3-contributor-20260902"] as const
+export const LIVE_MODEL = "meta/muse-spark-1.3"
+export const LIVE_MODEL_ALIASES = [LIVE_MODEL, "meta/muse-spark-1.3-20260902"] as const
 export const LIVE_PROVIDER = "Meta"
 export const LIVE_EXPERIMENT_ID = "monitor-live-11-12"
 export const LIVE_MODEL_DIGEST = sha256({ requestedModel: LIVE_MODEL, provider: LIVE_PROVIDER, admittedReturnedModelAliases: LIVE_MODEL_ALIASES })

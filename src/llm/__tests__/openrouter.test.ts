@@ -75,6 +75,11 @@ async function testOpaqueCacheRoutingKeyIsForwardedWithoutIdentityData(): Promis
 async function testMuseQualificationPinsOnlyMetaWithoutFallback(): Promise<void> {
 	const body = buildRequestBody({ ...baseRequest, providerOnly: "meta" }, "meta/muse-spark-1.3-contributor")
 	assert.deepEqual(body.provider, { only: ["meta"], allow_fallbacks: false })
+	const live = buildRequestBody(
+		{ ...baseRequest, providerOnly: "meta" },
+		"meta/muse-spark-1.3",
+	)
+	assert.deepEqual(live.provider, { only: ["meta"], allow_fallbacks: false })
 	assert.throws(() => buildRequestBody({ ...baseRequest, providerOnly: "meta" }, "another/model"), /supported only for Meta-routed Muse/)
 }
 

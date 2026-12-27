@@ -956,8 +956,13 @@ export function buildRequestBody(request: LlmRequest, model: string): Record<str
 		body.prompt_cache_key = request.cacheRoutingKey
 	}
 	if (request.providerOnly !== undefined) {
-		if (request.providerOnly !== "meta" || model !== "meta/muse-spark-1.3-contributor") {
-			throw new Error("providerOnly is supported only for Meta-routed Muse Contributor qualification")
+		const isMuseSpark =
+			model === "meta/muse-spark-1.3-contributor" ||
+			model === "meta/muse-spark-1.3"
+		if (request.providerOnly !== "meta" || !isMuseSpark) {
+			throw new Error(
+				"providerOnly is supported only for Meta-routed Muse Spark qualification",
+			)
 		}
 		body.provider = { only: ["meta"], allow_fallbacks: false }
 	}
