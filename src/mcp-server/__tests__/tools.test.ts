@@ -46,8 +46,12 @@ function testParseArgs(): void {
 
 async function testAllowlist(): Promise<void> {
 	const ws = await mkFixture()
+	const missing = path.join(os.tmpdir(), "hc-missing-mcp-root-expected")
 	assert.equal(assertAllowedWorkspace(ws, [os.tmpdir()]), await fsp.realpath(ws))
 	assert.throws(() => assertAllowedWorkspace(ws, ["/nonexistent-root"]))
+	const missingRoots = allowedRoots({ HEADLESSCODE_MCP_ROOTS: missing })
+	assert.deepEqual(missingRoots, [missing])
+	assert.throws(() => assertAllowedWorkspace(ws, missingRoots))
 	assert.ok(allowedRoots({}).length >= 1)
 }
 

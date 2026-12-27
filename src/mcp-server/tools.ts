@@ -24,6 +24,15 @@ export const DEFAULT_MEMORY_DIR = path.join(
 	os.homedir(), ".local", "share", "headlesscode", "memory",
 )
 
+function canonicalRoot(root: string): string {
+	const resolved = path.resolve(root)
+	try {
+		return fs.realpathSync(resolved)
+	} catch {
+		return resolved
+	}
+}
+
 /** Allowlisted workspace roots from $HEADLESSCODE_MCP_ROOTS. */
 export function allowedRoots(env: NodeJS.ProcessEnv = process.env): string[] {
 	const raw = env.HEADLESSCODE_MCP_ROOTS
@@ -31,7 +40,7 @@ export function allowedRoots(env: NodeJS.ProcessEnv = process.env): string[] {
 		path.join(os.homedir(), "Projects"),
 		path.join(os.homedir(), "PrivateProjects"),
 	]
-	return roots.map((root) => fs.realpathSync(path.resolve(root)))
+	return roots.map(canonicalRoot)
 }
 
 /** Resolve `workspace` and require it to sit under an allowed root. */
