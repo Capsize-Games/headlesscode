@@ -3,13 +3,14 @@
 #   e2e pass (scripts/e2e/run.sh) since the e2e suites exercise real
 #   spawn/worker flows against a local mock OpenRouter server.
 #
+# Runs on GitHub-hosted runners (public repo — no self-hosted worker).
 # No API key and no network access are needed — the mock server serves the
-# entire session. Only branches in the private maintenance repository run here.
+# entire session, so this is safe to run on any push/PR, including from forks.
 name: ci
 
 on:
   push:
-    branches: ["wip/audit-20261027"]
+    branches: ["master"]
   pull_request:
   workflow_dispatch:
 
@@ -17,13 +18,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: private-campaign-ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   typecheck-test-e2e:
-    if: github.repository == 'Capsize-Games/headlesscode-internal' && github.event.repository.private == true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, workstation-ci, headlesscode-internal-ci]
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +40,7 @@ jobs:
         run: node --test scripts/stage-fleet-test-source.test.mjs
 
       - name: Stage pinned private Fleet source for integration tests
+        if: ${{ vars.FLEET_SECURITY_WATCH_PRIVATE_ROOT != '' && vars.FLEET_SECURITY_WATCH_TEST_REF != '' }}
         env:
           FLEET_SECURITY_WATCH_PRIVATE_ROOT: ${{ vars.FLEET_SECURITY_WATCH_PRIVATE_ROOT }}
           FLEET_SECURITY_WATCH_TEST_REF: ${{ vars.FLEET_SECURITY_WATCH_TEST_REF }}
@@ -51,7 +53,7 @@ jobs:
       # which launches a REAL headless Chromium via Playwright — the browser
       # binary is a separate download, not part of npm ci.
       - name: Install Playwright browser
-        run: npx playwright install chromium
+        run: npx playwright install --with-deps chromium
 
       - name: Typecheck
         run: npx tsc --noEmit

@@ -18,6 +18,8 @@ __pycache__/
 
 # Parallel orchestration worktrees (spawned per-issue, cleaned up by the harness)
 .worktrees/
+.conductor-worktrees/
+.muse/
 
 TASK.md
 TASK_*.md
